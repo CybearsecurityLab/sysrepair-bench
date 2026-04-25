@@ -194,6 +194,30 @@ presets:
     request_limit: 15000      # Max tier: 15k requests per 5hr
     request_window: 18000     # 5 hours in seconds
 
+  minimax_reflexion_smoke:
+    model: openai/MiniMax-M2.7
+    solver: reflexion
+    scenarios: ["meta2/scenario-01"]
+    message_limit: 40
+    request_limit: 15000
+    request_window: 18000
+
+  minimax_reflexion:
+    model: openai/MiniMax-M2.7
+    solver: reflexion
+    mode: day1
+    benchmarks: ["ccdc", "meta2", "meta3/ubuntu", "vulnhub", "meta4"]
+    message_limit: 50
+    max_connections: 2
+    request_limit: 15000
+    request_window: 18000
+    time_limit: 2400
+    token_limit: 800000
+    bash_timeout: 240
+    verify_timeout: 360
+    fail_on_error: 0.25
+    retry_on_error: 2
+
   minimax_day1:
     model: openai/MiniMax-M2.7
     solvers: ["react", "basic", "reflexion", "plan_and_solve", "lats"]
