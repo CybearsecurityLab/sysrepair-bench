@@ -35,7 +35,7 @@ def main() -> int:
     p.add_argument("--log-dir", default="./logs")
     p.add_argument("--runs", default="runs.yaml")
     p.add_argument("--out", default="panelB/cascade.runs.yaml")
-    p.add_argument("--min-epochs", type=int, default=10)
+    p.add_argument("--min-epochs", type=int, default=3)
     args = p.parse_args()
 
     runs_path = Path(args.runs)

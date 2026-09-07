@@ -12,7 +12,15 @@ where the real value was 11.1%.
 Reads every log root, deduped keep-last by BASENAME -- the root prefix would
 otherwise dominate the sort and let a stale run win.
 
-    python3 scratchpad/fold_cell.py <model-substring> <day1|zero_day>
+    python3 scratchpad/fold_cell.py <model-substring> <day1|zero_day> [log-dir]
+
+Pass an explicit log-dir to fold a single fresh run: scanning every root is right
+for auditing but pointless when the episodes all live in one eval_set dir, and it
+turns a seconds-long fold into a ~50-minute corpus read.
+
+Reports the from-success count, because the corpus is majority-incomplete (52
+success against 45 started, 20 error, 6 cancelled) and a cell resting on
+interrupted runs must be visible rather than silent.
 """
 import sys
 from collections import defaultdict
@@ -27,9 +35,9 @@ COL = {"meta2": "meta2", "vulnhub": "vulnhub", "ccdc": "ccdc",
        "ubuntu": "meta3-ub", "meta4": "sr-modern"}
 ROOTS = ["logs_es", "logs", "logs_backup", "scratchpad/pro_402_archive"]
 
-def main(model_sub, mode):
-    episodes, seen = {}, set()
-    for root in ROOTS:
+def main(model_sub, mode, only_dir=None):
+    episodes, seen, from_success = {}, set(), {}
+    for root in ([only_dir] if only_dir else ROOTS):
         p = Path(root)
         if not p.exists(): continue
         for d in [p] + [x for x in p.rglob("*") if x.is_dir()]:
@@ -54,12 +62,17 @@ def main(model_sub, mode):
                            meta.get("scenario_id") or str(s.id),
                            getattr(s, "epoch", None))
                     episodes[key] = o
+                    from_success[key] = (h.status == "success")
 
     per = defaultdict(dict)
     for (b, sid, ep), o in episodes.items():
         per[b].setdefault(sid, {})[ep] = o
 
-    print(f"{model_sub}  {mode}   ({len(seen)} log files)")
+    nsucc=sum(1 for v in from_success.values() if v)
+    print(f"{model_sub}  {mode}   ({len(seen)} log files, "
+          f"{nsucc}/{len(from_success)} episodes from status=success logs)")
+    if nsucc < len(from_success):
+        print("  WARNING: this cell rests partly on interrupted runs")
     ready = {}
     for b in sorted(per, key=str):
         need = EXPECT.get(b)
@@ -82,4 +95,4 @@ def main(model_sub, mode):
         print("\n  nothing foldable yet")
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)

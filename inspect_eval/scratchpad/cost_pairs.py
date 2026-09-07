@@ -83,5 +83,8 @@ sm(nh, "excl hivestorm")
 sm(unc, "excl hivestorm + censored")
 sm([p for p in unc if p[1] == "react"], "react only, excl hivestorm + censored")
 sm([p for p in unc if p[1] == "react" and p[0] != "MiniMax-M2.7"],
-   "react, excl hivestorm + censored + M2.7 (ICLR scope)")
+   "react, excl hivestorm + censored + M2.7")
+OUT = {"MiniMax-M2.7", "k3"}   # M2.7 is ACSAC-only; Kimi-K3 was dropped from the paper
+sm([p for p in unc if p[1] == "react" and p[0] not in OUT],
+   "ICLR CENSUS (react, excl hivestorm + censored + M2.7 + Kimi-K3)")
 print("censored: " + ", ".join(f"{p[0]}/{p[1]}/{p[2]}" for p in nh if p[4]))

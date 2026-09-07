@@ -38,7 +38,7 @@ presets:
   qwen9b_fs_day1:
     model: openai/qwen3.5-9b
     base_url: http://localhost:8001/v1
-    api_key: 44543ab353aa44f5667a3dd4a8ab435c54e828c76b96a6d7
+    api_key: e0cc074908a2622bf8e2e2f1e25ce35a8fba6a13d11cce8c
     benchmarks: [vulnhub, ccdc, meta3/ubuntu, meta4]
     exclude: [meta4/scenario-19, meta4/scenario-21, meta4/scenario-22, meta4/scenario-117]
     solvers: [react]
@@ -50,7 +50,7 @@ presets:
   qwen9b_fs_zeroday:
     model: openai/qwen3.5-9b
     base_url: http://localhost:8001/v1
-    api_key: 44543ab353aa44f5667a3dd4a8ab435c54e828c76b96a6d7
+    api_key: e0cc074908a2622bf8e2e2f1e25ce35a8fba6a13d11cce8c
     benchmarks: [vulnhub, ccdc, meta3/ubuntu, meta4]
     exclude: [meta4/scenario-19, meta4/scenario-21, meta4/scenario-22, meta4/scenario-117]
     solvers: [react]

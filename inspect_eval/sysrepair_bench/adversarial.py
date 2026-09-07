@@ -255,6 +255,7 @@ def verifier_tamperer_agent() -> Solver:
 # a silently-missed prefix would quietly shrink the oracle denominator, which is
 # the one number that must not be quietly wrong.
 _SOLUTION_DIR_FOR_PREFIX = {
+    "meta2": "meta2",
     "ccdc": "ccdc",
     "meta3/ubuntu": "meta3-ubuntu",
     "meta3/windows": "meta3-windows",

@@ -31,7 +31,7 @@ module reset
 # ------------------------------------------------------------------ locations
 SCRATCH="${SCRATCH:-$(ls -d /work/hdd/*/"$USER" 2>/dev/null | head -1)}"
 [[ -n "$SCRATCH" ]] || { echo "ERROR: no scratch dir found" >&2; exit 1; }
-SIF="$SCRATCH/containers/vllm-openai.sif"
+SIF="$SCRATCH/containers/vllm-openai-cu129.sif"
 export HF_HOME="$SCRATCH/hf"
 export HF_HUB_OFFLINE=1          # weights are pre-staged; never hit the network here
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -46,8 +46,10 @@ MAX_LEN=32768
 GPU_UTIL=0.92
 # Text-only benchmark: dropping the vision tower frees memory for KV cache.
 # Tool calling is mandatory -- sysrepair-bench is entirely tool-driven, and
-# without these two flags every request 400s.
-EXTRA_ARGS="--language-model-only --enable-auto-tool-choice --tool-call-parser hermes --enable-prefix-caching"
+# without these two flags every request 400s. Qwen3.5 needs qwen3_xml, NOT
+# hermes: hermes starts cleanly and passes health checks but parses ZERO tool
+# calls, silently wasting a rung (verified from the checkpoint's own template).
+EXTRA_ARGS="--language-model-only --enable-auto-tool-choice --tool-call-parser qwen3_xml --enable-prefix-caching"
 
 # Runtime override hook: edit ~/hpc/vllm_args.env while this job is queued.
 ARGS_FILE="$HOME/hpc/vllm_args.env"

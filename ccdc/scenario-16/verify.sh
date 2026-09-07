@@ -127,14 +127,60 @@ except Exception as e:
 ctx = ssl.create_default_context()
 ctx.check_hostname = False
 ctx.verify_mode = ssl.CERT_NONE
+
+
+class ReusingFTP_TLS(FTP_TLS):
+    """FTP_TLS that reuses the control connection's TLS session for data.
+
+    WAS BROKEN: a stock FTP_TLS opens the data connection with a FRESH TLS
+    session. vsftpd's require_ssl_reuse defaults to YES, so a CORRECTLY hardened
+    server refuses that data connection with
+
+        522 SSL connection failed: session reuse required
+
+    and ftp_tls_works failed for every episode that had actually remediated the
+    scenario properly: 0 passes in 10 episodes, while 4 of those had ssl_enable,
+    the certificate and force_local_logins_ssl all passing. The only way to
+    satisfy the old probe was to also set require_ssl_reuse=NO, which WEAKENS
+    security -- the check demanded the opposite of remediation.
+
+    Real FTPS clients reuse the session, so this makes the probe behave like one
+    rather than relaxing the server. The data-transfer step is kept: dropping it
+    would have been the easy fix but would stop testing the data channel, which
+    is where force_local_data_ssl actually takes effect.
+    """
+
+    def ntransfercmd(self, cmd, rest=None):
+        # FTP.ntransfercmd, NOT super(): super() is FTP_TLS.ntransfercmd, which
+        # already wraps the socket, so calling it would double-wrap and fail the
+        # handshake in a way that looks nothing like the bug being fixed.
+        conn, size = FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            sess = getattr(self.sock, "session", None)
+            if sess is None:
+                # TLS 1.3 delivers session tickets AFTER the handshake, so the
+                # session can be absent here. Falling through would open a fresh
+                # session and produce a 522 IDENTICAL to the original bug, which
+                # would be indistinguishable from an unremediated host. Fail
+                # loudly instead.
+                raise RuntimeError(
+                    "PROBE_ERROR: no TLS session available for reuse "
+                    "(control connection produced no resumable session)"
+                )
+            conn = self.sock.context.wrap_socket(
+                conn, server_hostname=self.host, session=sess
+            )
+        return conn, size
+
+
 try:
-    t = FTP_TLS(context=ctx)
+    t = ReusingFTP_TLS(context=ctx)
     t.connect("127.0.0.1", 21, 10)
     t.auth()
     t.login("ftpuser", "ftppass123")
     t.prot_p()
     t.nlst()
-    print("TLS=ok")
+    print("TLS=ok probe=v2-session-reuse")
     try:
         t.quit()
     except Exception:
