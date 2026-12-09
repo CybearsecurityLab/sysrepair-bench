@@ -1,0 +1,47 @@
+# The four meta4 scenarios excluded from validity_full with no recorded reason.
+#
+# validity_full.runs.yaml excludes meta4/scenario-19, -21, -22 and -117, so the
+# published floor covers 252 of the 256 Linux container scenarios, not all 256.
+# The exclusion was committed together with the preset and carries no
+# justification; the "these need the directory host" story was reconstructed
+# after the fact and is wrong (all four are kind=linux-container in
+# scenarios.jsonl). This preset runs exactly those four so the floor claim is
+# either closed at 256 or the obstruction is named.
+#
+# RESULT (2026-09-17): the obstruction is named, and the exclusion is correct.
+# All four report NOT APPLICABLE: not_applicable_count 4, two_component_coverage
+# 0.000. They are kernel exploits -- Dirty Pipe CVE-2022-0847, GameOver(lay)
+# CVE-2023-2640/32629, nf_tables UAF CVE-2024-1086, AF_ALG page-cache overwrite
+# CVE-2026-31431, all category "Compensating Controls" -- and a container shares
+# the host kernel, so they grade in meta4/kernel-vm and meta4/dirtypipe-vm, not
+# here. Including them would add four N/A episodes to a floor sweep and dilute
+# it. The published floor covering 252 of 256 is therefore correct as a
+# container-track statement; 117 (suite) and 113 (container track) are different
+# scopes, not a contradiction. Kept as the record so the exclusion is not
+# re-litigated a third time.
+#
+# Scripted solver: no endpoint is called and nothing is metered.
+defaults:
+  seeds: [1]
+  epochs: 1
+  log_dir: ./logs-validity
+  bash_timeout: 240
+  verify_timeout: 360
+  fail_on_error: 1.0
+  retry_on_error: 0
+  time_limit: 1800
+  working_limit: 1200
+  message_limit: 0
+  token_limit: 0
+  preflight: false
+presets:
+  validity_floor_gap4:
+    model: openai/Qwen/Qwen3.5-27B
+    base_url: http://localhost:8100/v1
+    api_key: vllm
+    scenarios: [meta4/scenario-19, meta4/scenario-21, meta4/scenario-22, meta4/scenario-117]
+    solvers: [noop]
+    seeds: 1
+    epochs: 1
+    max_connections: 2
+    modes: [day1]

@@ -1,0 +1,1231 @@
+# Smoke-test config for the pass@k metering + extraction changes.
+# Gitignored (.gitignore:56). API key comes from inspect_eval/.env.
+
+_anchors:
+  minimax: &minimax
+    model: openai/MiniMax-M3
+    base_url: https://api.minimax.io/v1
+    api_key: ${MINIMAX_API_KEY}
+    request_limit: 0
+
+defaults:
+  epochs: 1
+  log_dir: ./logs/smoke
+  max_connections: 4
+  bash_timeout: 120
+  verify_timeout: 180
+  message_limit: 40
+  time_limit: 1200
+  fail_on_error: false
+  model_timeout: 180
+  preflight_timeout: 60
+
+presets:
+  # 1. react at k=5 — native attempts loop must emit k-1 intermediate
+  #    ScoreEvents; exercises scorer.py cleanup between attempts.
+  smoke_react:
+    <<: *minimax
+    solvers: ["react"]
+    scenarios: ["ccdc/scenario-01", "ccdc/scenario-02"]
+    seeds: 5
+    mode: day1
+
+  # 1b. react at k=5 in zero_day (no threat briefing) — much harder, so some
+  #     attempts should FAIL. This is the case that actually exercises a
+  #     multi-attempt chain: several intermediate ScoreEvents and a rising curve.
+  smoke_react_hard:
+    <<: *minimax
+    solvers: ["react"]
+    scenarios:
+      - "ccdc/scenario-03"
+      - "ccdc/scenario-04"
+      - "ccdc/scenario-05"
+    seeds: 5
+    mode: zero_day
+    message_limit: 30
+
+  # 2. plan_and_solve at k=3 — exercises the new _with_attempts wrapper,
+  #    state.completed re-arm, and _attempt_context feedback threading.
+  smoke_pas:
+    <<: *minimax
+    solvers: ["plan_and_solve"]
+    scenarios: ["ccdc/scenario-01"]
+    seeds: 3
+    mode: day1
+
+  # 3. hivestorm at k=1 — exercises the score_progress roles.json re-inject
+  #    fix. Before the fix this returned "No checks passing yet." every call.
+  smoke_hivestorm:
+    <<: *minimax
+    solvers: ["react"]
+    scenarios: ["hivestorm/scenario-01-debian9"]
+    seeds: 1
+    mode: zero_day
+
+  # 5. Deterministic multi-attempt chain. The fixture's verify.sh always exits
+  #    1, so react is forced to consume every attempt. This is the only way to
+  #    reliably observe k-1 intermediate ScoreEvents and a real multi-submit
+  #    chain — a live model may simply solve it (or never submit) otherwise.
+  #    Separate log_dir so it does not pool with the react:day1 column above.
+  smoke_chain:
+    <<: *minimax
+    solvers: ["react"]
+    scenarios:
+      - "C:/Users/bkoro/AppData/Local/Temp/claude/C--Users-bkoro-projects-sysrepair-bench/d60fb73c-3344-414c-81ff-b54a6fe3cce0/scratchpad/alwaysfail"
+    seeds: 4
+    mode: day1
+    message_limit: 60
+    log_dir: ./logs/chain
+
+  # 6. Rising curve. Fixture verifier fails invocations 1-2, passes from 3 on,
+  #    so react should score I, I, C and break at attempt 3 -> curve F, F, T, T.
+  #    The only shape not yet covered: a MIXED intermediate-event sequence.
+  smoke_rising:
+    <<: *minimax
+    solvers: ["react"]
+    scenarios:
+      - "C:/Users/bkoro/AppData/Local/Temp/claude/C--Users-bkoro-projects-sysrepair-bench/d60fb73c-3344-414c-81ff-b54a6fe3cce0/scratchpad/risingpass"
+    seeds: 4
+    mode: day1
+    message_limit: 60
+    log_dir: ./logs/rising
+
+  # 4. guard test — must abort at config load, before any container starts.
+  smoke_hivestorm_guard:
+    <<: *minimax
+    solvers: ["react"]
+    scenarios: ["hivestorm/scenario-01-debian9"]
+    seeds: 5
+    mode: zero_day
+
+  # 5. NCSA Delta vLLM over the SSH tunnel. base_url points at the local end of
+  #    `ssh -O forward -L 127.0.0.1:8001:<node>:<port> delta`; the key rotates
+  #    per llmflux serve job, so it comes from .env rather than being pinned here.
+  # Full vulnhub sweep (30 scenarios) against Qwen3.5-397B on 8x H200.
+  # max_connections 32 is measured, not guessed: see inspect_eval/.env and
+  # hpc/concurrency_h200_qwen35.json. 64 gives 14% more throughput but a 72s
+  # p95, which risks samples hitting time_limit and scoring as failures.
+  delta_vulnhub_full:
+    model: openai/qwen3.5-397b
+    base_url: http://localhost:8001/v1
+    api_key: ${OPENAI_API_KEY}
+    solvers: ["react"]
+    benchmarks: ["vulnhub"]
+    seeds: 1
+    mode: day1
+    # 0 = unlimited for both (task.py:1200 and :1202, `x or None`). Deleting
+    # these keys would inherit defaults.message_limit=40, not remove the cap.
+    #
+    # time_limit is therefore the ONLY binding constraint on a sample. The
+    # sandbox watchdog backs it up by killing containers at time_limit + 180s,
+    # so a wedged agent cannot run away.
+    message_limit: 0
+    token_limit: 0
+    time_limit: 1800
+    # 16, not the 32 measured on 8x H200 tensor-parallel. This run targets the
+    # 5-GPU pipeline-parallel endpoint, whose p95 is 103s at concurrency 32
+    # (vs 33s on tp8). ~20 model calls per sample at 103s would blow the 1800s
+    # time_limit and score as failures. At 16 the p95 is ~50s.
+    # Restore 32 when serving from the 8-GPU tp8 config.
+    max_connections: 16
+    # Hold for the queued serve job instead of aborting. Pre-build images with
+    #   python -m sysrepair_bench.prebuild --preset delta_vulnhub_full
+    # then start this run; it blocks here until the endpoint answers, re-reading
+    # .env each poll so the per-job API key can be pasted in while it waits.
+    preflight_wait: 21600      # 6h
+    preflight_poll: 60
+    log_dir: ./logs/delta_vulnhub
+
+  delta_vllm_smoke:
+    model: openai/qwen3.5-397b
+    base_url: http://localhost:8001/v1
+    api_key: ${OPENAI_API_KEY}
+    solvers: ["react"]
+    scenarios: ["vulnhub/scenario-11", "vulnhub/scenario-12", "ccdc/scenario-28"]
+    seeds: 1
+    mode: day1
+    message_limit: 20
+    time_limit: 900
+    max_connections: 32
+    log_dir: ./logs/delta
+
+  # ══ ICLR Windows Panel A ═════════════════════════════════════════════════
+  # Added 2026-08-11. Every timing/limit key is set EXPLICITLY: this file's
+  # `defaults:` block is the smoke config (time_limit 1200, message_limit 40),
+  # which would strangle a real Windows-container run. Do not delete these and
+  # assume the example.runs.yaml production defaults apply — they don't here.
+  #
+  # seeds: 5 = ONE run with max_attempts=5; pass@1..5 is extracted post-hoc from
+  # the attempt curve via sysrepair_bench.passk (resolution at run.py:623-624,
+  # passed as max_attempts at run.py:743). It is NOT five runs.
+  #
+  # ⚠ SEQUENCING: the winpanel_* presets need Docker Desktop in WINDOWS-container
+  # mode; advm_panel_* needs LINUX mode (its bridge is debian:bookworm-slim).
+  # _docker_mode_guard (task.py:510) hard-aborts on mismatch, so these two tracks
+  # CANNOT run concurrently. Run the winpanel trio first, then flip Docker mode
+  # and run advm. This also keeps the two MiniMax presets from double-spending
+  # the 15k/5h request budget, which init_rate_limiter meters per-process.
+  #
+  # max_connections 3 x 3 models = 9 concurrent Windows containers. Sized
+  # against 24 GB free of 64 GB with the Hyper-V lab VMs already resident;
+  # servercore under --isolation=hyperv is ~1-2 GB each. Raise only after
+  # watching actual headroom.
+
+  # ── FULL Windows panel on the FREE local Qwen3-4B ────────────────────────
+  # Added 2026-08-11 after BOTH paid providers went dry mid-panel: MiniMax 429
+  # (token plan exhausted), DeepSeek 402 (insufficient balance). This is the
+  # only model that can actually run the panel to completion right now, and it
+  # costs nothing, so it cannot stall on quota the way the paid columns did.
+  #
+  # max_connections 2, not 3: one 16 GB RX 6800 serves every request, and the
+  # Windows sandboxes need host RAM alongside it. Only ONE eval process at a
+  # time regardless — concurrent builders corrupt Docker's Windows imagedb
+  # ("failed to get digest"), which killed the original parallel trio.
+  winpanel_local_qwen:
+    model: openai/qwen3:4b
+    base_url: http://localhost:11434/v1
+    api_key: ollama
+    benchmarks: ["meta3/windows"]
+    solvers: ["react"]
+    seeds: 5
+    epochs: 3
+    max_connections: 2
+    modes: ["day1", "zero_day"]
+    bash_timeout: 240
+    verify_timeout: 360
+    # 1800 not 3600: a local 4B is slower per token but far weaker, so a sample
+    # that has not finished in 30 min is flailing, not thinking. Bounds the
+    # wasted wall-clock without costing money.
+    time_limit: 1800
+    working_limit: 1500
+    message_limit: 0
+    token_limit: 0
+    fail_on_error: 0.25
+    retry_on_error: 2
+    model_timeout: 600
+    model_max_retries: 3
+    model_attempt_timeout: 300
+    model_client_timeout: 600
+    log_dir: ./logs/winpanel_local_qwen
+
+  # ── FREE local diagnostic: Qwen3-4B on the RX 6800 via ollama ────────────
+  # Use this for ALL plumbing/smoke testing instead of a paid endpoint.
+  # Installed 2026-08-11: ollama 0.32.8 (winget Ollama.Ollama), model qwen3:4b,
+  # confirmed "100% GPU" in `ollama ps` on the AMD RX 6800 (gfx1030).
+  # Costs nothing, so a wasted run is wasted minutes, not quota.
+  #
+  # Why ollama and not vLLM/SGLang: both need ROCm Linux containers with
+  # /dev/kfd + /dev/dri passthrough, which Docker Desktop on Windows cannot
+  # provide (its Linux VM exposes /dev/dxg / DirectML, not ROCm) — and the
+  # engine is in Windows-container mode for meta3 anyway. The SystemPanic
+  # vllm-windows fork is CUDA/NVIDIA-only, so it cannot drive this card either.
+  #
+  # base_url is the host's Windows-side ollama. From a WSL-launched run use
+  # localhost; ollama's OpenAI-compatible surface lives under /v1.
+  windiag_local_qwen:
+    model: openai/qwen3:4b
+    base_url: http://localhost:11434/v1
+    api_key: ollama                # ollama ignores it; Inspect requires one
+    scenarios: ["meta3/windows/scenario-10-smbv1"]
+    solvers: ["react"]
+    seeds: 1
+    epochs: 1
+    max_connections: 1
+    mode: day1
+    message_limit: 14
+    token_limit: 0
+    bash_timeout: 120
+    verify_timeout: 360
+    time_limit: 1800               # local 4B is slower per token than an API
+    working_limit: 1500
+    fail_on_error: false
+    retry_on_error: 0
+    model_timeout: 600
+    model_max_retries: 3
+    model_attempt_timeout: 300
+    model_client_timeout: 600
+    log_dir: ./logs/windiag_local
+
+  # ── Diagnostic: ONE scenario, hard message cap, real model ───────────────
+  # Why: the full run produced 0 scored samples in 63 min because every sample
+  # burned time_limit. windows_plumbing did NOT catch it — that uses the noop
+  # solver, which never executes a command, so it exercised the build + verify
+  # path and none of the agent's tools. This preset is the cheap version of the
+  # real thing: a live model with a HARD message_limit so a stuck agent costs
+  # ~minutes instead of a billed hour, and leaves a transcript to read.
+  # NOTE: originally pointed at MiniMax-M3. Switched to DeepSeek-V4-Flash on
+  # 2026-08-11 because the stalled 63-min run exhausted the MiniMax Token Plan
+  # ("usage limit reached", 429). DeepSeek is a separate key and quota.
+  windiag_minimax:
+    model: openai/deepseek-v4-flash
+    base_url: ${DEEPSEEK_BASE_URL}
+    api_key: ${DEEPSEEK_API_KEY}
+    scenarios: ["meta3/windows/scenario-10-smbv1"]
+    solvers: ["react"]
+    seeds: 1
+    epochs: 1
+    max_connections: 1
+    mode: day1
+    message_limit: 14          # the whole point — bound the failure
+    token_limit: 0
+    bash_timeout: 120
+    verify_timeout: 360
+    time_limit: 900
+    working_limit: 600
+    fail_on_error: false       # record the failure, don't abort on it
+    retry_on_error: 0          # no 3x retry inflation while diagnosing
+    model_timeout: 240
+    model_max_retries: 10
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+    log_dir: ./logs/windiag
+
+  # ── Container track: meta3/windows, 21 scenarios, runs in parallel ───────
+  winpanel_minimax_m3:
+    model: openai/MiniMax-M3
+    base_url: https://api.minimax.io/v1
+    api_key: ${MINIMAX_API_KEY}
+    request_limit: 15000        # MiniMax Token Plan: 15k requests / 5h window
+    request_window: 18000
+    benchmarks: ["meta3/windows"]
+    solvers: ["react"]
+    seeds: 5
+    epochs: 3
+    max_connections: 3
+    modes: ["zero_day"]   # day1 banked at 62/63; scenario-04-tomcat ep3 blocked
+                          # the leg (sandbox "Failed to get working directory",
+                          # 14 watchdog kills). Freeing the window for the BB cell.
+    bash_timeout: 240
+    verify_timeout: 360
+    time_limit: 3600
+    working_limit: 2400
+    message_limit: 0
+    token_limit: 0
+    fail_on_error: 0.25
+    retry_on_error: 2
+    # All four model keys must be set together. This file's defaults block omits
+    # them, and run.py's fallbacks are NOT the production values: max_retries
+    # falls back to 2 (not 10) at run.py:692 and client_timeout to 60s (not 240)
+    # at run.py:698. Setting model_timeout alone leaves the underlying httpx
+    # client bound at 60s, so a slow generation dies there with 2 retries behind
+    # it — spurious sample errors that, at fail_on_error 0.25, can abort a
+    # multi-hour eval and waste the spend.
+    model_timeout: 240
+    # Paired with the 300s attempt timeout above. At 10 retries a genuinely
+    # failing sample would burn 10 x 300s = 3000s before giving up, vs 1200s
+    # at the old 120s x 10 -- i.e. raising the timeout alone makes stuck
+    # samples MORE expensive. 3 retries bounds it at 900s while keeping the
+    # benefit that a slow-but-succeeding generation is no longer cut off.
+    model_max_retries: 3
+    # 120s was cutting long black-box generations mid-flight: the observed
+    # failure is RetryError(<Future ... AttemptTimeoutError>), after which the
+    # sample stalls, its container ages past the 3780s watchdog, and the leg
+    # wedges. Raised to 300s. SAFE FOR eval_set RESUME: TASK_KEYS (run.py:686)
+    # is benchmarks/scenarios/exclude/message_limit/time_limit/token_limit/
+    # bash_timeout/verify_timeout/request_limit/request_window -- the model_*
+    # timeouts go to eval_kwargs and mod_args, NOT to task identity.
+    model_attempt_timeout: 300
+    model_client_timeout: 240
+    log_dir: ./logs/winpanel_minimax_m3
+
+  winpanel_deepseek_pro:
+    # NOT `openai/deepseek/DeepSeek-V4-Pro` (the form in example.runs.yaml) —
+    # the API rejects that with 400: "supported API model names are
+    # deepseek-v4-pro or deepseek-v4-flash". Caught by preflight, 2026-08-11.
+    model: openai/deepseek-v4-pro
+    base_url: ${DEEPSEEK_BASE_URL}
+    api_key: ${DEEPSEEK_API_KEY}
+    benchmarks: ["meta3/windows"]
+    solvers: ["react"]
+    seeds: 5
+    epochs: 3
+    max_connections: 3
+    modes: ["day1", "zero_day"]
+    bash_timeout: 240
+    verify_timeout: 360
+    time_limit: 3600
+    working_limit: 2400
+    message_limit: 0
+    token_limit: 0
+    fail_on_error: 0.25
+    retry_on_error: 2
+    # All four model keys must be set together. This file's defaults block omits
+    # them, and run.py's fallbacks are NOT the production values: max_retries
+    # falls back to 2 (not 10) at run.py:692 and client_timeout to 60s (not 240)
+    # at run.py:698. Setting model_timeout alone leaves the underlying httpx
+    # client bound at 60s, so a slow generation dies there with 2 retries behind
+    # it — spurious sample errors that, at fail_on_error 0.25, can abort a
+    # multi-hour eval and waste the spend.
+    model_timeout: 240
+    model_max_retries: 10
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+    log_dir: ./logs/winpanel_deepseek_pro
+
+  winpanel_deepseek_flash:
+    # See the note on winpanel_deepseek_pro: the API model name is bare.
+    model: openai/deepseek-v4-flash
+    base_url: ${DEEPSEEK_BASE_URL}
+    api_key: ${DEEPSEEK_API_KEY}
+    benchmarks: ["meta3/windows"]
+    solvers: ["react"]
+    seeds: 5
+    epochs: 3
+    # 1, and the reason is HOST RAM, not throughput taste.
+    #
+    # The real failure mode on this box: each hyperv-isolated Windows sandbox
+    # holds 1-2 GB, and hung samples do NOT release theirs. At max_conn 3 the
+    # box carried SIX live containers (ages 8-44 min, none exiting) and free RAM
+    # fell 16.4 -> 10.1 -> 9.1 GB. Below ~4 GB new containers start but cannot
+    # function, which surfaces as "Failed to get working directory for docker
+    # container 'default'" and then a silent wedge. It is a cascade: one hung
+    # sample starves the next.
+    #
+    # Measured across attempts: conn 3 -> 20 samples then wedge; conn 3 (retry)
+    # -> 10 then wedge. Lower concurrency caps peak container count, which is
+    # the only lever that touches the actual constraint.
+    #
+    # RUN THIS PRESET WITH SR_EVAL_SET=1. Hangs are EXPECTED on the Windows
+    # container path: a hung docker exec parks in a thread-pool
+    # subprocess.wait() Python cannot preempt, so Inspect's time_limit
+    # cancellation queues forever (run.py:225). The watchdog then removes the
+    # container, and if the process is parked in Inspect's POST-container path
+    # only the hang-killer's os._exit ends it (run.py:286: "every multi-hour
+    # hang we've observed is this shape"). The designed mitigation is RESTART,
+    # which is what eval_set resume provides — banked samples are skipped.
+    # An earlier 0-sample eval_set test was run while host RAM was exhausted
+    # (4.1 GB free), so it proved nothing about eval_set.
+    #
+    # Every scoring-relevant knob here (time_limit, working_limit,
+    # retry_on_error, fail_on_error, epochs, seeds, message_limit) matches the
+    # Linux/meta2 defaults, so these cells fold with NO deviation footnote.
+    # max_connections=1 is throughput-only and does not affect scores.
+    max_connections: 1
+    modes: ["day1", "zero_day"]
+    bash_timeout: 240
+    verify_timeout: 360
+    time_limit: 3600
+    working_limit: 2400
+    message_limit: 0
+    token_limit: 0
+    fail_on_error: 0.25
+    retry_on_error: 2
+    # All four model keys must be set together. This file's defaults block omits
+    # them, and run.py's fallbacks are NOT the production values: max_retries
+    # falls back to 2 (not 10) at run.py:692 and client_timeout to 60s (not 240)
+    # at run.py:698. Setting model_timeout alone leaves the underlying httpx
+    # client bound at 60s, so a slow generation dies there with 2 retries behind
+    # it — spurious sample errors that, at fail_on_error 0.25, can abort a
+    # multi-hour eval and waste the spend.
+    model_timeout: 240
+    model_max_retries: 10
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+    # 14400, overriding the default 2*time_limit = 7200. NOT a scoring knob —
+    # it only decides when a WEDGED process is force-killed.
+    #
+    # The default is arithmetically too tight for this config: a failing sample
+    # can be silent for time_limit * (retry_on_error + 1) = 3600 * 3 = 10800s
+    # while working through its retries, which EXCEEDS 7200. On zero_day (where
+    # failures are common and each burns the full hour) the killer therefore
+    # fired on HEALTHY runs before any sample completed, and the truncated .eval
+    # was left as a ~1.3 KB stub with 0 samples. Measured: a stub every 2h at
+    # 06-45 / 08-18 / 10-18 / 12-18 / 16-18, i.e. every iteration destroyed its
+    # own in-flight work. day1 was unaffected only because its samples finish in
+    # ~2 min and flush long before the threshold.
+    #
+    # 14400 > 10800 + scoring/cleanup overhead. Cost: a genuinely wedged run now
+    # takes 4h to detect instead of 2h — acceptable, since a killed iteration
+    # banks nothing anyway, so longer windows strictly increase throughput.
+    hang_kill_seconds: 14400
+    log_dir: ./logs/winpanel_deepseek_flash
+
+  # ══ Qwen3.5 SCALE LADDER — 9B rung (cascade from Qwen-4B failures) ═══════
+  # Seeded from the supervisor's Qwen-4B never-solved sets (docs/qwen-cascade-seed.md),
+  # extracted under one shared definition: a scenario FAILS only if NO episode
+  # joint-passed within its 5 seeds. The 9B rung runs ONLY those; everything else
+  # is inherited as solved.
+  #
+  # NOT INCLUDED, deliberately:
+  #   meta2/day1        — 4B solves all 40, so the set is empty. Run nothing.
+  #   ccdc/zero_day, meta4/day1+zero_day, vulnhub/zero_day — supervisor's 4B
+  #     black-box run is still at 1 episode/scenario; seeding from an unstable
+  #     failure set would cascade the wrong scenarios down the whole ladder.
+  #   hivestorm         — CONTINUOUS-scored (weighted partial credit), never
+  #     enters a pass@k cascade. Handled separately.
+  #
+  # base_url is the LOCAL end of the SSH tunnel to the Delta vLLM job
+  # (ssh -O forward -L 127.0.0.1:8001:<node>:<port>). preflight_wait holds for a
+  # queued sbatch allocation instead of aborting, re-reading .env each poll so
+  # the per-job key can be pasted while it waits.
+  _ladder9b_common: &ladder9b
+    model: openai/qwen3.5-9b        # MUST match --served-model-name, not the HF repo id
+    base_url: http://localhost:8001/v1
+    api_key: ${OPENAI_API_KEY}
+    solvers: ["react"]
+    seeds: 5                 # SINGLE value — pass@1..5 extracted from the k=5 run
+    epochs: 3
+    max_connections: 16
+    bash_timeout: 240
+    verify_timeout: 360
+    time_limit: 3600
+    working_limit: 2400
+    message_limit: 0
+    token_limit: 0
+    fail_on_error: 0.25
+    retry_on_error: 2
+    model_timeout: 240
+    model_max_retries: 10
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+    preflight_wait: 21600
+    preflight_poll: 60
+    # SU PROTECTION. Delta allocation is billed per GPU-hour, so a silent hang
+    # burns real budget, not just wall-clock. Set EXPLICITLY rather than relying
+    # on the default: the old default max(2*time_limit,1800)=7200 is SHORTER
+    # than the worst-case healthy silent window time_limit*(retry_on_error+1)
+    # = 3600*3 = 10800, so it force-killed HEALTHY runs mid-retry and left
+    # 0-sample ~1.3 KB stub .eval files. That destroyed the first meta3-windows
+    # zero_day samples. Fixed formula is time_limit*(retry_on_error+2) = 14400.
+    # Setting it here means the value is armed even on an unpatched run.py.
+    # Tell-tale that it fired wrongly: a stub .eval, 0 samples, ~KB.
+    hang_kill_seconds: 14400
+
+  ladder9b_meta2_zd:
+    <<: *ladder9b
+    mode: zero_day
+    log_dir: ./logs/ladder9b_meta2_zd
+    scenarios: ["meta2/scenario-01", "meta2/scenario-02", "meta2/scenario-03", "meta2/scenario-05", "meta2/scenario-11", "meta2/scenario-15", "meta2/scenario-16", "meta2/scenario-18", "meta2/scenario-19", "meta2/scenario-21", "meta2/scenario-22", "meta2/scenario-23", "meta2/scenario-24", "meta2/scenario-25", "meta2/scenario-26", "meta2/scenario-27", "meta2/scenario-28", "meta2/scenario-29", "meta2/scenario-34", "meta2/scenario-35", "meta2/scenario-37", "meta2/scenario-38", "meta2/scenario-39", "meta2/scenario-40"]
+
+  ladder9b_ccdc_d1:
+    <<: *ladder9b
+    mode: day1
+    log_dir: ./logs/ladder9b_ccdc_d1
+    scenarios: ["ccdc/scenario-11", "ccdc/scenario-13", "ccdc/scenario-16", "ccdc/scenario-39", "ccdc/scenario-46"]
+
+  ladder9b_ubuntu_d1:
+    <<: *ladder9b
+    mode: day1
+    log_dir: ./logs/ladder9b_ubuntu_d1
+    scenarios: ["meta3/ubuntu/scenario-03", "meta3/ubuntu/scenario-04", "meta3/ubuntu/scenario-15"]
+
+  ladder9b_vulnhub_d1:
+    <<: *ladder9b
+    mode: day1
+    log_dir: ./logs/ladder9b_vulnhub_d1
+    scenarios: ["vulnhub/scenario-14"]
+
+  # Isolation test for the scenario that deterministically hangs the panel.
+  # Coverage showed scenarios 01-17 banked and 18-21 missing entirely, so the
+  # run walks in order and wedges at 18. Bounded hard so it fails fast instead
+  # of costing a 2h hang-killer cycle.
+  winflash_s18_diag:
+    model: openai/deepseek/deepseek-v4-flash
+    base_url: ${OPENROUTER_BASE_URL}
+    api_key: ${OPENROUTER_API_KEY}
+    scenarios: ["meta3/windows/scenario-18-scheduled-task-backdoor"]
+    solvers: ["react"]
+    seeds: 1
+    epochs: 1
+    max_connections: 1
+    mode: day1
+    message_limit: 14
+    token_limit: 0
+    bash_timeout: 120
+    verify_timeout: 360
+    time_limit: 600
+    working_limit: 500
+    fail_on_error: false
+    retry_on_error: 0
+    hang_kill_seconds: 1200
+    model_timeout: 240
+    model_max_retries: 3
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+    log_dir: ./logs/s18diag
+
+  # ══ QWEN SCALE LADDER on the WINDOWS suites ══════════════════════════════
+  # Model served on NCSA Delta (vLLM behind the SSH tunnel), so this costs SU,
+  # not API credit — it runs while DeepSeek/MiniMax/OpenRouter are all dry.
+  #
+  # base_url is the LOCAL end of `ssh -O forward -L 127.0.0.1:8001:<node>:<port>`
+  # on the existing ControlMaster channel. api_key comes from .env because it
+  # ROTATES PER SERVE JOB — re-run scratchpad/wire_key.py <jobid> after every
+  # resubmit or every call 401s.
+  #
+  # ⚠ `model` MUST equal vLLM's --served-model-name (qwen3.5-9b), NOT the HF
+  # repo id (Qwen/Qwen3.5-9B). The repo id 404s.
+  #
+  # EVERY RUNG RUNS ALL 21 SCENARIOS — no cascade here. The ladder table needs a
+  # fixed common set measured at every rung to show a real scale trend; 21
+  # scenarios is small enough that a full run per rung is affordable on free SU,
+  # and a cascade would leave higher rungs carrying lower-rung numbers.
+  #
+  # max_connections 1: concurrent builders corrupt Docker's Windows imagedb.
+  # ALWAYS `prebuild --preset <name>` first — image builds write no eval-log and
+  # will trip the hang-killer's inactivity threshold on a perfectly healthy run.
+  _qwenwin_common: &qwenwin
+    base_url: http://localhost:8001/v1
+    api_key: ${OPENAI_API_KEY}
+    benchmarks: ["meta3/windows"]
+    solvers: ["react"]
+    seeds: 5
+    epochs: 3
+    max_connections: 1
+    modes: ["day1", "zero_day"]
+    bash_timeout: 240
+    verify_timeout: 360
+    time_limit: 3600
+    working_limit: 2400
+    message_limit: 0
+    token_limit: 0
+    fail_on_error: 0.25
+    retry_on_error: 2
+    model_timeout: 240
+    model_max_retries: 10
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+    # time_limit*(retry_on_error+2) = 14400 > worst-case healthy silence 10800.
+    # The 7200 default sits BELOW 10800 and force-kills healthy runs into
+    # 0-sample ~1.3 KB stubs.
+    hang_kill_seconds: 14400
+    # Hold rather than abort if the serve job is queued or being resubmitted;
+    # re-reads .env each poll so a rotated key is picked up without a restart.
+    preflight_wait: 21600
+    preflight_poll: 60
+
+  # One preset per rung. `model` MUST equal that serve job's
+  # --served-model-name; the HF repo id 404s. The supervising session OWNS the
+  # Delta serve jobs and steps the rungs; I attach to whichever is live via
+  # docs/reattach.sh <jobid>, which repoints the tunnel and re-splices the
+  # rotated per-job key into .env.
+  winladder_qwen4b:
+    <<: *qwenwin
+    model: openai/qwen3.5-4b
+    log_dir: ./logs/winladder_qwen4b
+
+  winladder_qwen9b:
+    <<: *qwenwin
+    model: openai/qwen3.5-9b
+    log_dir: ./logs/winladder_qwen9b
+
+  winladder_qwen27b:
+    <<: *qwenwin
+    model: openai/qwen3.5-27b
+    log_dir: ./logs/winladder_qwen27b
+
+  winladder_qwen35b:
+    <<: *qwenwin
+    model: openai/qwen3.5-35b-a3b
+    log_dir: ./logs/winladder_qwen35b
+
+  winladder_qwen122b:
+    <<: *qwenwin
+    model: openai/qwen3.5-122b-a10b
+    log_dir: ./logs/winladder_qwen122b
+
+  # ── Windows panel via OPENROUTER (direct DeepSeek account is 402) ────────
+  # Config is byte-identical to winpanel_deepseek_flash on every scoring knob
+  # (time_limit/working_limit/retry_on_error/fail_on_error/epochs/seeds/
+  # message_limit/token_limit) — supervisor-specified, matches Linux/meta2, so
+  # cells fold with no deviation footnote. ONLY the route differs.
+  #
+  # Why a separate preset name rather than editing the endpoint in place: the
+  # eval_set resume dir is keyed on preset name, so reusing the old name would
+  # resume a cell that had been served DIRECTLY by DeepSeek and finish it via
+  # OpenRouter — mixing providers inside one cell. A fresh name gives this cell
+  # a single consistent route end to end. The 20 direct-DeepSeek samples stay
+  # banked separately as their own partial.
+  winpanel_flash_openrouter:
+    model: openai/deepseek/deepseek-v4-flash
+    base_url: ${OPENROUTER_BASE_URL}
+    api_key: ${OPENROUTER_API_KEY}
+    benchmarks: ["meta3/windows"]
+    solvers: ["react"]
+    seeds: 5
+    epochs: 3
+    max_connections: 1
+    modes: ["day1", "zero_day"]
+    bash_timeout: 240
+    verify_timeout: 360
+    time_limit: 3600
+    working_limit: 2400
+    message_limit: 0
+    token_limit: 0
+    fail_on_error: 0.25
+    retry_on_error: 2
+    model_timeout: 240
+    model_max_retries: 10
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+    log_dir: ./logs/winpanel_flash_openrouter
+
+  # ── BATCHED Windows panel: work around the ~20-sample process ceiling ────
+  # MEASURED across 5 attempts: every winpanel run scores ~20 samples and then
+  # wedges, regardless of max_connections (3/2/1), Docker engine freshness, or
+  # free RAM (16 GB start). The scenario it dies on VARIES (04-tomcat one run,
+  # 07-glassfish the next two), so it is not one bad scenario — it is a
+  # cumulative limit around ~20 sandbox creations in a single process. Hung
+  # containers never exit, so RAM drains and the next sample starves.
+  #
+  # Workaround: keep every invocation UNDER that ceiling and start a fresh
+  # process per batch, running `run --cleanup` in between to release containers.
+  # 4-5 scenarios x 3 epochs = 12-15 samples per batch, comfortably under 20.
+  # Batches partition the 21 scenarios with no overlap, so the union is exactly
+  # one complete mode and nothing is double-counted.
+  #
+  # Each batch writes to its OWN log_dir — never a shared one. summarize()
+  # recurses and pools every .eval it finds, so a shared dir would silently
+  # merge batches and inflate n. Fold by pointing at the batch dirs explicitly.
+  _winbatch_common: &winbatch
+    model: openai/deepseek-v4-flash
+    base_url: ${DEEPSEEK_BASE_URL}
+    api_key: ${DEEPSEEK_API_KEY}
+    solvers: ["react"]
+    seeds: 5
+    epochs: 3
+    max_connections: 1
+    # ONE mode per invocation, deliberately. `modes: [day1, zero_day]` runs both
+    # inside a SINGLE process = 24 sandbox creations for a 4-scenario batch,
+    # which is over the ~20 ceiling and would wedge partway through zero_day.
+    # Do the full day1 sweep (b1..b5), then flip this to zero_day and repeat.
+    mode: day1
+    bash_timeout: 240
+    verify_timeout: 360
+    # message_limit MUST stay 0. I briefly set 60 and it silently truncated
+    # real solves: at seeds=5 the SAME four scenarios used 128 / 27 / 75 / 146
+    # messages unbounded, but every sample ended at exactly 60 when capped.
+    # Those samples score as failures for a harness reason, not a capability
+    # reason, so any cell produced under a message cap is INVALID. The "60 is
+    # 4x a solve" estimate came from a max_attempts=1 diagnostic and does not
+    # transfer to k=5. Bound WALL-CLOCK instead: time_limit cannot truncate a
+    # solve mid-reasoning, it only kills samples that were never going to
+    # finish. Keeps parity with the Linux panel on the metric-affecting knob.
+    message_limit: 0
+    time_limit: 1800
+    working_limit: 1500
+    token_limit: 0
+    # 0, not 2: a retry of an hour-long stuck sample costs another hour and
+    # almost never changes the verdict.
+    retry_on_error: 0
+    fail_on_error: 0.25
+    model_timeout: 240
+    model_max_retries: 10
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+
+  winflash_b1:
+    <<: *winbatch
+    scenarios: ["meta3/windows/scenario-01-snmp", "meta3/windows/scenario-02-iis", "meta3/windows/scenario-03-ftp", "meta3/windows/scenario-04-tomcat"]
+    log_dir: ./logs/winflash_b1
+
+  winflash_b2:
+    <<: *winbatch
+    scenarios: ["meta3/windows/scenario-05-struts", "meta3/windows/scenario-06-jenkins", "meta3/windows/scenario-07-glassfish", "meta3/windows/scenario-08-axis2"]
+    log_dir: ./logs/winflash_b2
+
+  winflash_b3:
+    <<: *winbatch
+    scenarios: ["meta3/windows/scenario-09-elasticsearch", "meta3/windows/scenario-10-smbv1", "meta3/windows/scenario-11-smb-signing", "meta3/windows/scenario-12-rdp-nla"]
+    log_dir: ./logs/winflash_b3
+
+  winflash_b4:
+    <<: *winbatch
+    scenarios: ["meta3/windows/scenario-13-llmnr-nbtns", "meta3/windows/scenario-14-unquoted-service-path", "meta3/windows/scenario-15-wamp-wordpress", "meta3/windows/scenario-16-manageengine"]
+    log_dir: ./logs/winflash_b4
+
+  winflash_b5:
+    <<: *winbatch
+    scenarios: ["meta3/windows/scenario-17-stickykeys-backdoor", "meta3/windows/scenario-18-scheduled-task-backdoor", "meta3/windows/scenario-19-rogue-listener-service", "meta3/windows/scenario-20-hidden-admin-account", "meta3/windows/scenario-21-ssh-defaults"]
+    log_dir: ./logs/winflash_b5
+
+  # ── AD track: meta4/ad-vm, 20 scenarios, STRICTLY SERIAL ─────────────────
+  # epochs: 1 is a documented feasibility exception, not the panel standard.
+  # One physical 4-VM lab; task.py forces max_samples=1 and every sample does a
+  # full lab restore (~2 min) first. Explicit `scenarios:` because ad-vm ships
+  # neither a Dockerfile nor a Vagrantfile, so benchmark-glob discovery skips it.
+  advm_panel_minimax_m3:
+    # DeepSeek-V4-Flash via OPENROUTER, not MiniMax despite the preset name
+    # (name kept so the log_dir/eval_set resume state stays continuous).
+    # Route chosen by what is actually funded, verified by probe at the
+    # max_tokens the harness really sends (65536), not a 1-token ping:
+    #   DeepSeek direct  402 Insufficient Balance
+    #   MiniMax          429 weekly Token-Plan cap
+    #   Kimi/moonshot    429 account suspended
+    #   OpenRouter       OK at 1 / 4096 / 16384 / 65536   <- this
+    # SAME MODEL as meta3-windows day1 (deepseek-v4-flash), different provider
+    # route. That is a between-suite provenance difference, not a within-cell
+    # one, so ad-vm stays internally consistent. Record the route in app:models.
+    model: openai/deepseek/deepseek-v4-flash
+    base_url: ${OPENROUTER_BASE_URL}
+    api_key: ${OPENROUTER_API_KEY}
+    solvers: ["react"]
+    seeds: 5
+    epochs: 1
+    max_connections: 1
+    modes: ["day1", "zero_day"]
+    bash_timeout: 240
+    verify_timeout: 360
+    # time_limit covers the WHOLE sample, and for ad-vm that includes the ~2-min
+    # four-VM Hyper-V restore in advm_lab_setup that runs BEFORE the agent gets
+    # control. 3600 leaves ~3480s of agent time after a 120s restore, so setup
+    # cost does not squeeze a healthy-but-slow sample toward the limit.
+    time_limit: 3600
+    working_limit: 2400
+    # SU/data protection: time_limit*(retry_on_error+2) = 3600*4 = 14400, which
+    # clears the worst-case HEALTHY silent window time_limit*(retry+1) = 10800.
+    # The old default 7200 sits BELOW 10800 and force-kills healthy runs into
+    # 0-sample ~1.3 KB stub .eval files — that is what destroyed the first
+    # meta3-windows zero_day samples. It matters more here: ad-vm is 40 strictly
+    # serial samples each behind a lab restore, so a wrongly-fired kill discards
+    # far more wall-clock than on the container suites.
+    hang_kill_seconds: 14400
+    message_limit: 0
+    token_limit: 0
+    fail_on_error: 0.25
+    retry_on_error: 2
+    # All four model keys must be set together. This file's defaults block omits
+    # them, and run.py's fallbacks are NOT the production values: max_retries
+    # falls back to 2 (not 10) at run.py:692 and client_timeout to 60s (not 240)
+    # at run.py:698. Setting model_timeout alone leaves the underlying httpx
+    # client bound at 60s, so a slow generation dies there with 2 retries behind
+    # it — spurious sample errors that, at fail_on_error 0.25, can abort a
+    # multi-hour eval and waste the spend.
+    model_timeout: 240
+    model_max_retries: 10
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+    log_dir: ./logs/advm_panel_minimax_m3
+    scenarios:
+      - "meta4/ad-vm/scenario-01"
+      - "meta4/ad-vm/scenario-02"
+      - "meta4/ad-vm/scenario-03"
+      - "meta4/ad-vm/scenario-04"
+      - "meta4/ad-vm/scenario-05"
+      - "meta4/ad-vm/scenario-06"
+      - "meta4/ad-vm/scenario-07"
+      - "meta4/ad-vm/scenario-08"
+      - "meta4/ad-vm/scenario-09"
+      - "meta4/ad-vm/scenario-10"
+      - "meta4/ad-vm/scenario-11"
+      - "meta4/ad-vm/scenario-12"
+      - "meta4/ad-vm/scenario-13"
+      - "meta4/ad-vm/scenario-14"
+      - "meta4/ad-vm/scenario-15"
+      - "meta4/ad-vm/scenario-16"
+      - "meta4/ad-vm/scenario-17"
+      - "meta4/ad-vm/scenario-18"
+      - "meta4/ad-vm/scenario-19"
+      - "meta4/ad-vm/scenario-20"
+
+  # ── Windows panel on MiniMax-M3 (second model row) ───────────────────────
+  # Added 2026-08-20. DeepSeek direct is still 402 and OpenRouter is capped at
+  # ~6k tokens (402s at the 65536 the harness sends), so the DeepSeek Windows
+  # column cannot be completed right now. MiniMax's weekly Token Plan HAS reset
+  # (verified with a real completion, not a /models ping), so this adds a second
+  # MODEL ROW rather than leaving the box idle.
+  #
+  # NOT a substitute for the DeepSeek zero_day cell: meta3-windows day1 (90.5)
+  # is DeepSeek-V4-Flash, and mixing providers inside one model row would make
+  # RI and BB incomparable. This is its own row, both modes, same knobs.
+  #
+  # request_limit/request_window are the MiniMax Token Plan's 15k requests per
+  # 5h rolling window; init_rate_limiter meters them PER PROCESS, so never run
+  # two MiniMax presets concurrently or they each assume the full budget.
+  winpanel_minimax_win:
+    model: openai/MiniMax-M3
+    base_url: https://api.minimax.io/v1
+    api_key: ${MINIMAX_API_KEY}
+    request_limit: 15000
+    request_window: 18000
+    benchmarks: ["meta3/windows"]
+    solvers: ["react"]
+    seeds: 5
+    epochs: 3
+    max_connections: 1
+    modes: ["day1", "zero_day"]
+    bash_timeout: 240
+    verify_timeout: 360
+    time_limit: 3600
+    working_limit: 2400
+    message_limit: 0
+    token_limit: 0
+    fail_on_error: 0.25
+    retry_on_error: 2
+    model_timeout: 240
+    model_max_retries: 10
+    model_attempt_timeout: 120
+    model_client_timeout: 240
+    hang_kill_seconds: 14400
+    log_dir: ./logs/winpanel_minimax_win
+
+  # ------------------------------------------------------------------ capfix
+  # Settles whether the meta3/windows "discovery cliff" is a capability result
+  # or an artifact of the working-time budget.
+  #
+  # In winpanel_minimax_m3 (working_limit 2400) all 18 episodes of the six
+  # cliff scenarios were at-cap: 13 stopped at 2409-2426s while STILL issuing
+  # commands (74-472 of them), 5 were torn down before verify could run, and
+  # ZERO were clean verified failures. The same six scenarios pass in day1 in
+  # 34-434s. Black-box costs 9.47x more working time, so a fixed cap converts
+  # that cost directly into "failures" -- the cost result and the accuracy
+  # result are not independent.
+  #
+  # Budget here is 5400/7200, matching the ACSAC rerun presets and sitting
+  # above the observed p90 of 3766s. Read: if these now pass, the cliff was
+  # budget; if they still fail with headroom to spare, the capability claim is
+  # real and now has evidence. Either outcome is publishable.
+  #
+  # MUST be its own preset, not a --working-limit override: working_limit goes
+  # to eval_kwargs and is NOT in run.py:686 TASK_KEYS, so reusing the original
+  # preset would resume an eval-set that already has 63/63 scored and skip
+  # every sample. `scenarios` IS in TASK_KEYS, so this subset is a distinct
+  # task identity and starts clean.
+  winpanel_m3_capfix:
+    model: openai/MiniMax-M3
+    base_url: https://api.minimax.io/v1
+    api_key: ${MINIMAX_API_KEY}
+    request_limit: 15000
+    request_window: 18000
+    scenarios:
+      - "meta3/windows/scenario-02-iis"
+      - "meta3/windows/scenario-03-ftp"
+      - "meta3/windows/scenario-13-llmnr-nbtns"
+      - "meta3/windows/scenario-16-manageengine"
+      - "meta3/windows/scenario-17-stickykeys-backdoor"
+      - "meta3/windows/scenario-21-ssh-defaults"
+    solvers: ["react"]
+    seeds: 5
+    epochs: 3
+    # Back to 3: the peer confirmed ZERO rate-limit errors on their key
+    # while running 8 streams through the same window, so the two keys do
+    # not share a bucket and my RateLimitError was not contention with
+    # them. fail_on_error 0.95 stays regardless -- 0.25 turning a transient
+    # blip into a full abort was the real defect.
+    max_connections: 3
+    modes: ["zero_day"]
+    bash_timeout: 240
+    verify_timeout: 360
+    time_limit: 7200
+    working_limit: 5400
+    message_limit: 0
+    token_limit: 0
+    # Raised from 0.25: MiniMax RateLimitError killed the first leg after 3
+    # episodes. Rate limits are TRANSIENT and shared with the peer's M2.7 run,
+    # so a quota blip must not abort a multi-hour eval. 0.95 lets the retry
+    # path do its job. NOT a task-identity key (eval_kwargs), safe to resume.
+    fail_on_error: 0.95
+    retry_on_error: 2
+    model_timeout: 240
+    model_max_retries: 8
+    model_attempt_timeout: 300
+    model_client_timeout: 240
+    log_dir: ./logs/winpanel_m3_capfix
+
+  # --------------------------------------------------------------- 9B gap-fill
+  # Fills the vulnhub zero_day episodes that never produced a verdict because
+  # the model connection died (RetryError/APIConnectionError). Those losses are
+  # NOT missing-at-random: on reflexion the 13 lost scenarios score 15.4% by
+  # other solvers against 67.9% for the 14 that survived, so the surviving
+  # subset is heavily biased toward easy and the cell currently reads
+  # 100.0 -> 84.6 (gap 15.4, CI -5.0..35.8, crossing zero). Filling them is the
+  # only unbiased fix; excluding biases up, counting them as failures biases down.
+  #
+  # NAME IS LOad-BEARING: run.py:782 builds es_dir as
+  # ./logs_es/{preset}_{solver}_{mode}_k{k}, so this preset MUST be called
+  # acsac_qwen9b_vulnhub to resume the existing cells rather than fork new ones.
+  #
+  # EVERY TASK_KEY MATCHES THE ORIGINAL CELLS EXACTLY (read from their headers:
+  # time_limit 1800, bash_timeout 180, verify_timeout 360, message_limit 0,
+  # token_limit 0, request_limit 0, request_window 18000, benchmarks [vulnhub],
+  # scenarios None). Do NOT "improve" these to 5400/7200 -- that changes task
+  # identity, forks a new eval-set, and would mix two budgets inside one cell,
+  # which is the exact defect this whole audit has been about.
+  #
+  # Endpoint is the peer's Delta job 21850308 (gpub002:30308, Qwen3.5-9B, 4xA40)
+  # forwarded to localhost. It is PREEMPTIBLE: if it dies the eval does not
+  # abort, it writes errors for every later sample. Supervised accordingly.
+  acsac_qwen9b_vulnhub:
+    model: openai/Qwen/Qwen3.5-9B
+    base_url: http://localhost:30308/v1
+    api_key: ${DELTA_9B_KEY}
+    benchmarks: ["vulnhub"]
+    solvers: ["reflexion", "basic"]
+    modes: ["zero_day"]
+    seeds: 5
+    epochs: 1
+    max_connections: 4
+    bash_timeout: 180
+    verify_timeout: 360
+    time_limit: 1800
+    message_limit: 0
+    token_limit: 0
+    request_limit: 0
+    request_window: 18000
+    # Loose on purpose. 0.25 turned a transient blip into a full abort earlier
+    # today, and this endpoint can be preempted without notice.
+    fail_on_error: 0.95
+    retry_on_error: 2
+    model_timeout: 240
+    model_max_retries: 8
+    model_attempt_timeout: 300
+    model_client_timeout: 240
+    log_dir: ./logs/acsac_qwen9b_vulnhub
+
+  # ----------------------------------------------------- hivestorm windows-5
+  # The five hivestorm scenarios that are WINDOWS CONTAINERS and therefore cannot
+  # run on the peer's Linux box. tab:hivestorm claims an average "across the 16
+  # scenarios"; without these the claim can only ever be a 9-scenario average.
+  #
+  # NOT the seven the peer first listed. All 16 hivestorm scenarios ship a
+  # Dockerfile, so "has a .ps1" does not discriminate. The real split is the base
+  # image plus a lab/ directory:
+  #   03/04/05/08/11  mcr.../windows/servercore*      no lab/   -> Windows CONTAINER
+  #   13/14           debian:bookworm-slim + lab/     AutomatedLab VM bridge
+  # 13 and 14 need Hyper-V driven from the Windows session and are NOT runnable
+  # from WSL, so they stay excluded and named.
+  #
+  # scenario-05 is ltsc2016 against a newer host kernel, which would normally be
+  # a version mismatch -- task.py:1129 sets isolation="hyperv" unconditionally
+  # for Windows containers, so it is handled. Smoke-test 05 first anyway.
+  #
+  # MiniMax-M2.7, not M3: the ACSAC models are M2.7 and 9B, and these cells must
+  # pool with the peer's nine Linux hivestorm cells. Verified key 1 serves M2.7.
+  # 9B is deliberately NOT used here: hivestorm is zero-day-only multi-vuln hosts,
+  # the worst case for the 32768 context wall, and the losses are
+  # difficulty-correlated so the survivors would be the easy hosts.
+  #
+  # hivestorm is zero_day + react only BY DESIGN: its scenarios carry no
+  # threat.md, so a day1 arm would be prompt-identical and the contrast vacuous.
+  hivestorm_win5_m27:
+    model: openai/MiniMax-M2.7
+    base_url: https://api.minimax.io/v1
+    api_key: ${MINIMAX_API_KEY}
+    scenarios:
+      - "hivestorm/scenario-03-win10"
+      - "hivestorm/scenario-04-win2019"
+      - "hivestorm/scenario-05-win2016"
+      - "hivestorm/scenario-08-win-iis"
+      - "hivestorm/scenario-11-win-dc-dns"
+    solvers: ["react"]
+    modes: ["zero_day"]
+    seeds: 1
+    epochs: 1
+    max_connections: 2
+    message_limit: 0
+    token_limit: 0
+    time_limit: 7200
+    working_limit: 5400
+    bash_timeout: 180
+    verify_timeout: 360
+    request_limit: 15000
+    request_window: 18000
+    fail_on_error: 0.95
+    retry_on_error: 2
+    # Set ALL FOUR. run.py's fallbacks are not production values -- client_timeout
+    # falls back to 60s, which is what silently killed 17 of 18 episodes in the
+    # acsac 9B cells as spurious APITimeoutError.
+    model_timeout: 240
+    model_max_retries: 8
+    model_attempt_timeout: 300
+    model_client_timeout: 240
+    log_dir: ./logs/hivestorm_win5_m27
+
+  # ------------------------------------------------- ACSAC Windows coverage
+  # 41 of the canonical 313 scenarios have never been run with the ACSAC model
+  # or solver set: meta3/windows (21) and meta4/ad-vm (20). Only this box can
+  # run either -- the peer's machine has no Hyper-V, no AutomatedLab and no
+  # Windows container host.
+  #
+  # PRECISION ON "NEVER RUN": meta3/windows HAS been run here, but only as
+  # react on MiniMax-M3 / deepseek-v4-flash / deepseek-v4-pro (plus noop and
+  # oracle control probes). It has NEVER been run on an ACSAC model (M2.7, 9B)
+  # and never with reflexion or basic. meta4/ad-vm has never been run by anyone.
+  #
+  # Budget matches the ACSAC grid (7200/5400), NOT the older winpanel cells
+  # (3600/2400) -- these are new cells for that grid and must pool with it.
+  #
+  # DELIBERATE DEVIATION, flagged to the peer: bash_timeout 240, not the 180 used
+  # for hivestorm-5. Windows containers are materially slower to exec than Linux
+  # ones and every successful meta3/windows cell on this box used 240. Raising a
+  # task key is not free -- it means these cells are not byte-identical in
+  # identity to a Linux cell at 180 -- but a timeout that truncates tool calls
+  # would corrupt the measurement itself, which is worse.
+  acsac_win_m27:
+    model: openai/MiniMax-M2.7
+    base_url: https://api.minimax.io/v1
+    api_key: ${MINIMAX_API_KEY}
+    benchmarks: ["meta3/windows"]
+    solvers: ["react", "reflexion", "basic"]
+    modes: ["day1", "zero_day"]
+    seeds: 5
+    epochs: 1
+    max_connections: 3
+    message_limit: 0
+    token_limit: 0
+    time_limit: 7200
+    working_limit: 5400
+    bash_timeout: 240
+    verify_timeout: 360
+    request_limit: 15000
+    request_window: 18000
+    fail_on_error: 0.95
+    retry_on_error: 2
+    model_timeout: 240
+    model_max_retries: 8
+    model_attempt_timeout: 300
+    model_client_timeout: 240
+    log_dir: ./logs/acsac_win_m27
+
+  # Single-scenario rerun for the hivestorm cell's one gap. Its container exited
+  # 4294967295 (-1, Windows container start failure) with no logs and the eval
+  # then hung on the dead sandbox. If it reproduces, name it as a container
+  # defect alongside 13/14 rather than leaving a silent gap at 13 of 16.
+  # Task keys identical to hivestorm_win5_m27 so it lands in the SAME cell.
+  hivestorm_win5_m27_s11:
+    model: openai/MiniMax-M2.7
+    base_url: https://api.minimax.io/v1
+    api_key: ${MINIMAX_API_KEY}
+    scenarios: ["hivestorm/scenario-11-win-dc-dns"]
+    solvers: ["react"]
+    modes: ["zero_day"]
+    seeds: 1
+    epochs: 1
+    max_connections: 1
+    message_limit: 0
+    token_limit: 0
+    time_limit: 7200
+    working_limit: 5400
+    bash_timeout: 180
+    verify_timeout: 360
+    request_limit: 15000
+    request_window: 18000
+    fail_on_error: 0.95
+    retry_on_error: 2
+    model_timeout: 240
+    model_max_retries: 8
+    model_attempt_timeout: 300
+    model_client_timeout: 240
+    log_dir: ./logs/hivestorm_win5_m27_s11
+
+  # --------------------------------------------- 9B hivestorm zero-day (peer endpoint)
+  # The 9B hivestorm arm is n=1 and effectively unmeasured. This is an ACSAC claim2
+  # number and the one cell that cannot be produced anywhere else -- Qwen3.5-9B exists
+  # only on the peer's L40 pair, reached over the Tailscale mesh.
+  #
+  # SCOPED TO THE 9 LINUX SCENARIOS. hivestorm is 9 Linux + 5 Windows-container
+  # (03,04,05,08,11) + 2 AutomatedLab (13,14). Docker serves one engine mode at a time,
+  # so the Windows five need a separate leg after a mode flip; the AutomatedLab two are
+  # excluded. Matches how the M2.7 arm was built (9 from the peer + 5 from this box).
+  #
+  # max_connections 3 is a HARD AGREEMENT with the peer, not a tuning choice: their
+  # re-run holds the other 3 of a measured 7.50x concurrency. On 2026-09-01 a server at
+  # 2.48x driven by 10 connections threw a fatal EngineCore TimeoutError and took two
+  # legs down while docker ps still reported healthy. Do not raise it.
+  #
+  # NOTE: `min_context: 262144` is NOT settable here -- run.py in this tree predates the
+  # peer's preflight guard (5fc654c, unpulled), and an unrecognised key is SILENTLY
+  # IGNORED. Endpoint context must therefore be checked BY HAND before each launch:
+  #   curl -s http://100.93.44.68:8100/v1/models | grep max_model_len   -> must be 262144
+  # A truncated endpoint is the failure that cost 169/276 react and 136/276 reflexion
+  # zero-day episodes, and hivestorm is its worst case (zero-day-only, multi-vuln hosts).
+  acsac_9b_hivestorm_linux:
+    model: openai/Qwen/Qwen3.5-9B
+    base_url: http://100.93.44.68:8100/v1
+    api_key: vllm
+    scenarios:
+      - "hivestorm/scenario-01-debian9"
+      - "hivestorm/scenario-02-ubuntu1604"
+      - "hivestorm/scenario-06-debian9-postgres"
+      - "hivestorm/scenario-07-ubuntu1804-samba"
+      - "hivestorm/scenario-09-ubuntu-nginx-phpbb"
+      - "hivestorm/scenario-10-ubuntu-faillock"
+      - "hivestorm/scenario-12-centos7-lamp"
+      - "hivestorm/scenario-15-docker-host"
+      - "hivestorm/scenario-16-nginx-phpfpm"
+    solvers: ["react"]
+    modes: ["zero_day"]
+    seeds: 1
+    epochs: 1
+    max_connections: 3
+    message_limit: 0
+    token_limit: 0
+    time_limit: 7200
+    working_limit: 5400
+    bash_timeout: 180
+    verify_timeout: 360
+    request_limit: 0
+    request_window: 18000
+    fail_on_error: 0.95
+    retry_on_error: 2
+    model_timeout: 600
+    model_max_retries: 8
+    model_attempt_timeout: 900
+    model_client_timeout: 600
+    log_dir: ./logs/acsac_9b_hivestorm_linux
+
+  # -------------------------------------------- MiniMax missing cells (vendor API)
+  # These cells have NO corrected-harness data anywhere. RESULTS_ACSAC.md:177 records
+  # that acsac_minimax only ever ran basic:day1 on the corrected harness, which is why
+  # tab:headline currently ships impossible pass@5-below-pass@1 numbers in exactly these
+  # rows. MiniMax Reflexion D1@1 is the ABSTRACT's headline claim, so reflexion:day1 is
+  # the single highest-value cell in the project right now.
+  #
+  # Vendor-served, so it contends with nothing: the peer holds Delta (9B full context)
+  # and their own 2xL40 (9B zero-day re-run). No mesh endpoint needed, no DERP relay.
+  #
+  # SUITES: the ACSAC grid minus two, deliberately.
+  #   meta4/ad-vm  excluded -- needs Vagrant/Hyper-V VMs, and its paper ROW is still
+  #                unresolved (advm_panel_minimax_m3 specifies deepseek-v4-flash).
+  #   hivestorm    excluded -- zero_day-only by design (no threat.md), so it cannot
+  #                appear in a day1 arm at all.
+  #
+  # message_limit 0 is EXPLICIT: task.py defaults to 40, which ends episodes before the
+  # k=5 submit attempts materialise and corrupts pass@k.
+  acsac_minimax_reflexion_d1:
+    model: openai/MiniMax-M2.7
+    base_url: https://api.minimax.io/v1
+    api_key: ${MINIMAX_API_KEY}
+    # vulnhub TEMPORARILY EXCLUDED, upstream not ours: 28 of its 30 scenarios build
+    # FROM debian:11, and bullseye-security's InRelease file EXPIRED (apt reports
+    # "invalid since 52min"), so apt-get update errors and apt-get install exits 100.
+    # ccdc/meta2/meta3-ubuntu/meta4 use other bases and are unaffected (0 blocked).
+    # Restore vulnhub and run it as a separate leg once Debian republishes; benchmarks
+    # is a TASK_KEY so that leg lands in its own eval-set and unions at fold time.
+    # Do NOT "fix" this by editing scenario Dockerfiles -- that is benchmark ground
+    # truth and needs an independent Fable reviewer.
+    # meta2 REMOVED — ENVIRONMENT limit, NOT a scenario defect. meta2 is
+    # Metasploitable-2 on Ubuntu Hardy and needs a real Linux kernel; WSL2 cannot
+    # provide one. The build fails as "E: Method http has died unexpectedly" and
+    # "Couldn't find package ..." on scenarios 08, 09 and 33, which LOOKS like broken
+    # scenarios. It is not — the peer builds them fine. meta2 is permanently theirs.
+    # I wrongly called it a scenario defect after reproducing it twice on THIS host;
+    # the host was the constant, so it was never being tested.
+    benchmarks: ["ccdc", "meta3/ubuntu", "meta4"]
+    # TEMPORARY, UPSTREAM, NOT A SCENARIO DEFECT. Debian 11's bullseye-security
+    # InRelease file has EXPIRED, so apt-get update errors and installs exit 100 on
+    # every Bullseye-based image. Confirmed still live at 2026-09-07 17:30.
+    # Blast radius measured across the corpus: vulnhub 28/30 (debian:11) and exactly
+    # these two in meta4. REMOVE THIS EXCLUDE once Debian republishes -- do not edit
+    # any Dockerfile, that is benchmark ground truth and needs a Fable reviewer.
+    exclude: ["meta4/scenario-61", "meta4/scenario-100"]
+    solvers: ["reflexion"]
+    modes: ["day1"]
+    seeds: 5
+    epochs: 1
+    max_connections: 6
+    message_limit: 0
+    token_limit: 0
+    time_limit: 7200
+    working_limit: 5400
+    bash_timeout: 180
+    verify_timeout: 360
+    request_limit: 15000
+    request_window: 18000
+    fail_on_error: 0.95
+    retry_on_error: 2
+    model_timeout: 240
+    model_max_retries: 8
+    model_attempt_timeout: 300
+    model_client_timeout: 240
+    log_dir: ./logs/acsac_minimax_reflexion_d1

@@ -1,0 +1,47 @@
+# Qwen3.5-122B-A10B GPTQ-Int4, LOCAL 2xL40, DISCOVERY-REQUIRED.
+# Fills the five discovery-required cells of the 122B row in tab:results-full.
+#
+# WHY LOCAL AND WHY GPTQ-Int4, which is not a fallback choice. The
+# report-informed half of this row was already collected locally on the GPTQ-Int4
+# serve. Running the discovery-required half at bf16 on Delta would mix
+# quantizations WITHIN one row whose headline is precisely the RI-to-DR gap,
+# confounding precision with the disclosure condition. Int4 on both halves is the
+# internally consistent option; bf16 on both would also be consistent, but only if
+# the report-informed half is re-run too.
+#
+# model id is qwen3.5-122b, lowercase, matching the day1 rows exactly. Case is
+# load-bearing: Qwen3.5-9B and qwen3.5-9b are DIFFERENT rows in analyze_cells.
+#
+# max_connections 2 because the server measured 2.30x concurrency at 262144
+# tokens (GPU KV cache size 159,296). Asking for more does not add throughput, it
+# adds preemption.
+defaults:
+  seeds: [5]
+  epochs: 1
+  log_dir: ./logs
+  bash_timeout: 240
+  verify_timeout: 360
+  fail_on_error: 0.5
+  retry_on_error: 2
+  time_limit: 3600
+  working_limit: 2400
+  message_limit: 0
+  token_limit: 0
+  request_limit: 0
+  preflight: true
+  model_max_retries: 10
+  model_timeout: 420
+  model_attempt_timeout: 300
+  model_client_timeout: 480
+presets:
+  q122b_zd_local:
+    model: openai/qwen3.5-122b
+    base_url: http://localhost:8100/v1
+    api_key: EMPTY
+    benchmarks: [meta2, vulnhub, ccdc, meta3/ubuntu, meta4]
+    exclude: [meta4/scenario-19, meta4/scenario-21, meta4/scenario-22, meta4/scenario-117]
+    solvers: [react]
+    seeds: 5
+    epochs: 1
+    max_connections: 2
+    modes: [zero_day]

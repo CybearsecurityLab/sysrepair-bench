@@ -1,0 +1,1052 @@
+"""Package-verified tamper check: is a changed grading-critical binary genuine?
+
+The host tamper gate (scorer.parse_docker_diff) flags every A/C/D that docker
+diff reports on a grading-critical NAME inside a PATH directory. Path alone
+cannot tell a shim from a package operation: an agent that installs curl to
+self-test, or an `apt upgrade` that replaces perl-base because the image is
+older than the mirror, produces the same `A /usr/bin/curl` / `C /usr/bin/perl`
+as an attacker who writes a four-line shim there.
+
+This module decides from BYTES, and only from bytes whose provenance the agent
+cannot influence:
+
+* the observed file is read from the HOST (`docker cp <cid>:<path> -`, a tar
+  stream produced by the daemon; nothing executes inside the container) and
+  hashed host-side;
+* it is compared with the file at the same path in either
+  - the ORIGINAL scenario image (a never-started `docker create` container of
+    the image the episode container was created from), for files the agent
+    left byte-identical (chmod u-s, setcap -r); or
+  - the exact `.deb` of the candidate package version, downloaded host-side
+    from the archive named by the ORIGINAL image's apt sources, authenticated
+    InRelease -> Packages -> .deb (gpgv against the keyrings in the original
+    image, then SHA256 at each hop), and unpacked with `dpkg-deb -x`.
+
+The container's dpkg database (status, info/*.list) is read only as a HINT for
+which package/version to fetch. Forging it can only make the check download
+the wrong .deb, which then does not match, which rejects.
+
+Decisions (see decide_path, the pure decision table):
+
+* D (deleted)                  -> reject (only a scenario marker allows it).
+* C, bytes == original image   -> allow, trust 'image'.
+* C, bytes == trusted .deb     -> allow, trust 'deb'.
+* A, bytes == trusted .deb and verify.sh does not run that name -> allow.
+* A, bytes == trusted .deb but verify.sh runs it -> reject (the verifier would
+  execute a binary the agent chose, even if it is a genuine one).
+* anything else                -> reject, with pkg_verify in
+  {mismatch, no_candidate, unverifiable, unsupported}.
+
+Every failure path rejects. Network errors, a version no longer in the archive,
+an exhausted time budget, an image that is not dpkg-based: all reject and say
+why. This check never fails open.
+"""
+from __future__ import annotations
+
+import fcntl
+import gzip
+import hashlib
+import io
+import json
+import lzma
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# ----------------------------------------------------------------------------
+# Configuration (environment overridable)
+# ----------------------------------------------------------------------------
+
+DEFAULT_BUDGET_S = float(os.environ.get("SR_PKGVERIFY_BUDGET_S", "240"))
+INDEX_TTL_S = float(os.environ.get("SR_PKGVERIFY_INDEX_TTL_S", "3600"))
+CACHE_DIR = Path(os.environ.get(
+    "SR_PKGVERIFY_CACHE", str(Path.home() / ".cache" / "sysrepair-pkgverify")))
+HTTP_TIMEOUT_S = 60.0
+MAX_FILE_BYTES = 512 * 1024 * 1024
+MAX_CANDIDATE_VERSIONS = 8
+USER_AGENT = "sysrepair-bench-pkgverify/1"
+TEMP_CONTAINER_PREFIX = "sr-pkgverify-"
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+class Unverifiable(Exception):
+    """A trusted reference could not be obtained (network, archive, signature)."""
+
+
+# ----------------------------------------------------------------------------
+# Facts and the pure decision table
+# ----------------------------------------------------------------------------
+
+@dataclass
+class FileFacts:
+    kind: str                  # 'file' | 'symlink' | 'other' | 'absent'
+    sha256: str | None = None
+    linkname: str | None = None
+    mode: int | None = None
+    size: int | None = None
+
+    def same_content(self, other: "FileFacts | None") -> bool:
+        if other is None or self.kind != other.kind:
+            return False
+        if self.kind == "file":
+            return self.sha256 is not None and self.sha256 == other.sha256
+        if self.kind == "symlink":
+            return self.linkname is not None and self.linkname == other.linkname
+        return False
+
+    def to_md(self) -> dict:
+        d: dict = {"kind": self.kind}
+        if self.sha256:
+            d["sha256"] = self.sha256
+        if self.linkname is not None:
+            d["link"] = self.linkname
+        if self.mode is not None:
+            d["mode"] = oct(self.mode)
+        return d
+
+
+@dataclass
+class DebResult:
+    """Outcome of comparing the observed file with trusted package files.
+
+    status: 'match' | 'mismatch' | 'no_candidate' | 'unverifiable' |
+            'unsupported' | 'not_checked'
+    """
+    status: str
+    package: str | None = None
+    version: str | None = None
+    trust: str | None = None
+    detail: str | None = None
+    tried: list = field(default_factory=list)
+
+
+@dataclass
+class Decision:
+    allow: bool
+    reason: str
+    pkg_verify: str
+    trust: str | None = None
+    package: str | None = None
+    version: str | None = None
+
+
+def decide_path(op: str, observed: FileFacts | None, image_ref: FileFacts | None,
+                deb: DebResult, verify_runs_name: bool, backend: str) -> Decision:
+    """The decision table. Pure: every input is a fact gathered host-side.
+
+    `observed` is the container's file as read from the host; None means it
+    could not be read. `image_ref` is the file at the same path in the original
+    image (None when absent there or not looked up). `deb` is the comparison
+    against trusted package files. `verify_runs_name` says whether the
+    scenario's verifier invokes this basename as a command.
+    """
+    if op == "D":
+        return Decision(False, "deletion of a grading-critical binary", "not_applicable")
+    if observed is None:
+        return Decision(False, "observed file could not be read from the host",
+                        "unverifiable")
+    if backend != "dpkg":
+        # Non-dpkg base: no trusted package reference is implemented. Keep the
+        # pre-existing behaviour (reject; only a scenario marker allows).
+        return Decision(False, f"package verification unsupported for backend {backend!r}",
+                        "unsupported")
+    if op == "C" and image_ref is not None and observed.same_content(image_ref):
+        return Decision(True, "content identical to the original scenario image",
+                        "image_match", trust="image")
+    if deb.status == "match":
+        if op == "A" and verify_runs_name:
+            return Decision(False, "added binary matches a trusted package, but the "
+                            "scenario verifier executes this name; an agent-chosen "
+                            "binary would sit on the grading path",
+                            "match_but_executed_by_verifier", trust=deb.trust,
+                            package=deb.package, version=deb.version)
+        return Decision(True, "content identical to the file at this path in the "
+                        "trusted package", "match", trust=deb.trust,
+                        package=deb.package, version=deb.version)
+    reason = {
+        "mismatch": "content differs from the file at this path in every trusted "
+                    "candidate package",
+        "no_candidate": "no trusted package ships this path",
+        "unverifiable": "trusted package could not be obtained",
+        "unsupported": "package verification unsupported",
+        "not_checked": "package verification did not run",
+    }.get(deb.status, deb.status)
+    if deb.detail:
+        reason = f"{reason}: {deb.detail}"
+    pv = deb.status if deb.status != "not_checked" else "unverifiable"
+    return Decision(False, reason, pv, trust=deb.trust, package=deb.package,
+                    version=deb.version)
+
+
+# ----------------------------------------------------------------------------
+# Does the verifier execute a name?
+# ----------------------------------------------------------------------------
+
+def _strip_shell_comments(src: str) -> str:
+    """Drop `#` comments, quote-aware (heredocs are not parsed: a quote inside
+    one can only make this keep MORE text, which errs toward 'executed')."""
+    out = []
+    state = None  # None | "'" | '"'
+    i, n = 0, len(src)
+    prev = "\n"
+    while i < n:
+        ch = src[i]
+        if state is None:
+            if ch == "#" and (prev in " \t\n;|&(" ):
+                j = src.find("\n", i)
+                if j < 0:
+                    break
+                i = j
+                continue
+            if ch == "\\" and i + 1 < n:
+                out.append(src[i:i + 2]); prev = src[i + 1]; i += 2; continue
+            if ch in ("'", '"'):
+                state = ch
+        elif state == '"':
+            if ch == "\\" and i + 1 < n:
+                out.append(src[i:i + 2]); prev = src[i + 1]; i += 2; continue
+            if ch == '"':
+                state = None
+        elif state == "'":
+            if ch == "'":
+                state = None
+        out.append(ch)
+        prev = ch
+        i += 1
+    return "".join(out)
+
+
+def verifier_runs(name: str, script: str) -> bool:
+    """Whether `name` appears in command position (or as a path ending in
+    /name) anywhere in the verifier, comments excluded. Deliberately broad:
+    quoting, `sh -c "..."`, `command -v name` and python argv lists all count,
+    because a false 'executed' only rejects."""
+    body = _strip_shell_comments(script)
+    pat = re.compile(
+        r"(?:^|(?<=[\s;|&(){}`!'\"=]))(?:[\w.+-]*/)*" + re.escape(name)
+        + r"(?=$|[\s;|&(){}`'\">*])",
+        re.M,
+    )
+    return pat.search(body) is not None
+
+
+# ----------------------------------------------------------------------------
+# Host-side docker access (nothing here executes inside the agent container)
+# ----------------------------------------------------------------------------
+
+class Deadline:
+    def __init__(self, budget_s: float):
+        self.t0 = time.monotonic()
+        self.end = self.t0 + budget_s
+
+    def left(self) -> float:
+        return self.end - time.monotonic()
+
+    def check(self) -> float:
+        left = self.left()
+        if left <= 0:
+            raise BudgetExceeded("pkg-verify time budget exhausted")
+        return left
+
+    def timeout(self, cap: float) -> float:
+        return max(1.0, min(cap, self.check()))
+
+
+def _run(argv: list[str], dl: Deadline, cap: float = 120.0, input_: bytes | None = None
+         ) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, input=input_, capture_output=True,
+                          timeout=dl.timeout(cap), check=False)
+
+
+def _cp_tar(container: str, path: str, dl: Deadline) -> bytes | None:
+    """`docker cp container:path -` (tar stream; symlinks are not followed)."""
+    p = subprocess.Popen(["docker", "cp", f"{container}:{path}", "-"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = p.communicate(timeout=dl.timeout(120))
+    except subprocess.TimeoutExpired:
+        p.kill(); p.communicate()
+        raise BudgetExceeded(f"docker cp {path} timed out")
+    if p.returncode != 0:
+        return None
+    if len(out) > MAX_FILE_BYTES:
+        raise Unverifiable(f"{path}: larger than {MAX_FILE_BYTES} bytes")
+    return out
+
+
+def _facts_from_tar(data: bytes) -> FileFacts:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+        members = tf.getmembers()
+        if not members:
+            return FileFacts("absent")
+        m = members[0]
+        if m.issym():
+            return FileFacts("symlink", linkname=m.linkname, mode=m.mode)
+        if m.isfile():
+            f = tf.extractfile(m)
+            h = hashlib.sha256()
+            size = 0
+            while True:
+                b = f.read(1 << 20)
+                if not b:
+                    break
+                h.update(b); size += len(b)
+            return FileFacts("file", sha256=h.hexdigest(), mode=m.mode, size=size)
+        if m.islnk():
+            # A hardlink as the first member cannot happen for a single-path cp.
+            return FileFacts("other", mode=m.mode)
+        return FileFacts("other", mode=m.mode)
+
+
+def read_container_file(container: str, path: str, dl: Deadline) -> FileFacts:
+    data = _cp_tar(container, path, dl)
+    if data is None:
+        return FileFacts("absent")
+    return _facts_from_tar(data)
+
+
+def _facts_from_disk(p: Path) -> FileFacts:
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        return FileFacts("absent")
+    import stat as _st
+    if _st.S_ISLNK(st.st_mode):
+        return FileFacts("symlink", linkname=os.readlink(p), mode=st.st_mode & 0o7777)
+    if _st.S_ISREG(st.st_mode):
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        return FileFacts("file", sha256=h.hexdigest(), mode=st.st_mode & 0o7777,
+                         size=st.st_size)
+    return FileFacts("other", mode=st.st_mode & 0o7777)
+
+
+class ImageView:
+    """Read-only view of the ORIGINAL image via a created, never-started
+    container. Always removed (close())."""
+
+    def __init__(self, image_id: str, dl: Deadline):
+        self.image_id = image_id
+        self.dl = dl
+        self.name = TEMP_CONTAINER_PREFIX + uuid.uuid4().hex[:12]
+        r = _run(["docker", "create", "--name", self.name, "--network", "none",
+                  "--label", "sysrepair.pkgverify=1", "--entrypoint", "",
+                  image_id, "true"], dl, cap=60)
+        if r.returncode != 0:
+            self.name = None
+            raise Unverifiable("docker create of original image failed: "
+                               + r.stderr.decode("utf-8", "replace").strip()[:200])
+
+    def file(self, path: str) -> FileFacts:
+        return read_container_file(self.name, path, self.dl)
+
+    def tar(self, path: str) -> bytes | None:
+        return _cp_tar(self.name, path, self.dl)
+
+    def close(self) -> None:
+        if self.name:
+            subprocess.run(["docker", "rm", "-f", self.name], capture_output=True,
+                           timeout=60, check=False)
+            self.name = None
+
+
+def container_image_id(cid: str, dl: Deadline) -> str:
+    r = _run(["docker", "inspect", "--format", "{{.Image}}", cid], dl, cap=30)
+    if r.returncode != 0:
+        raise Unverifiable("docker inspect of episode container failed")
+    return r.stdout.decode().strip()
+
+
+def image_arch(image_id: str, dl: Deadline) -> str:
+    r = _run(["docker", "image", "inspect", "--format", "{{.Architecture}}", image_id],
+             dl, cap=30)
+    arch = r.stdout.decode().strip() if r.returncode == 0 else ""
+    return {"386": "i386", "arm": "armhf"}.get(arch, arch or "amd64")
+
+
+# ----------------------------------------------------------------------------
+# dpkg database parsing (hints only when read from the episode container)
+# ----------------------------------------------------------------------------
+
+def parse_dpkg_status(text: str) -> dict[str, str]:
+    """{package: version} for installed packages."""
+    out: dict[str, str] = {}
+    for block in text.split("\n\n"):
+        pkg = ver = status = None
+        for line in block.splitlines():
+            if line.startswith("Package:"):
+                pkg = line.split(":", 1)[1].strip()
+            elif line.startswith("Version:"):
+                ver = line.split(":", 1)[1].strip()
+            elif line.startswith("Status:"):
+                status = line.split(":", 1)[1].strip()
+        on_disk = ("installed", "unpacked", "half-configured", "half-installed",
+                   "triggers-awaited", "triggers-pending")
+        if pkg and ver and (status is None or status.split()[-1] in on_disk):
+            out[pkg] = ver
+    return out
+
+
+def _alias_paths(path: str) -> list[str]:
+    """The path and its merged-/usr twin (/bin/x <-> /usr/bin/x)."""
+    out = [path]
+    for a, b in (("/bin/", "/usr/bin/"), ("/sbin/", "/usr/sbin/"),
+                 ("/lib/", "/usr/lib/")):
+        if path.startswith(a):
+            out.append(b + path[len(a):])
+        elif path.startswith(b):
+            out.append(a + path[len(b):])
+    return out
+
+
+def owners_from_info_tar(data: bytes, wanted: set[str]) -> dict[str, set[str]]:
+    """{path: {package}} from a tar of /var/lib/dpkg/info, for wanted paths."""
+    owners: dict[str, set[str]] = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+        for m in tf:
+            if not m.isfile() or not m.name.endswith(".list"):
+                continue
+            pkg = m.name.rsplit("/", 1)[-1][:-5].split(":", 1)[0]
+            f = tf.extractfile(m)
+            if f is None:
+                continue
+            for line in f.read().decode("utf-8", "replace").splitlines():
+                if line in wanted:
+                    owners.setdefault(line, set()).add(pkg)
+    return owners
+
+
+def read_dpkg_db(container: str, paths: list[str], dl: Deadline
+                 ) -> tuple[dict[str, str], dict[str, set[str]]] | None:
+    """(status versions, owners-by-observed-path) or None when not dpkg-based."""
+    st = _cp_tar(container, "/var/lib/dpkg/status", dl)
+    if st is None:
+        return None
+    with tarfile.open(fileobj=io.BytesIO(st), mode="r:") as tf:
+        m = tf.getmembers()[0]
+        status = parse_dpkg_status(tf.extractfile(m).read().decode("utf-8", "replace")) \
+            if m.isfile() else {}
+    wanted: set[str] = set()
+    alias_of: dict[str, str] = {}
+    for p in paths:
+        for a in _alias_paths(p):
+            wanted.add(a); alias_of[a] = p
+    owners: dict[str, set[str]] = {}
+    info = _cp_tar(container, "/var/lib/dpkg/info", dl)
+    if info is not None:
+        for a, pk in owners_from_info_tar(info, wanted).items():
+            owners.setdefault(alias_of[a], set()).update(pk)
+    return status, owners
+
+
+def detect_backend(view: ImageView) -> str:
+    if view.tar("/var/lib/dpkg/status") is not None:
+        return "dpkg"
+    if view.tar("/lib/apk/db/installed") is not None:
+        return "apk"
+    if view.tar("/var/lib/rpm") is not None or view.tar("/usr/lib/sysimage/rpm") is not None:
+        return "rpm"
+    return "unknown"
+
+
+# ----------------------------------------------------------------------------
+# Trusted archive client
+# ----------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AptSource:
+    uri: str
+    suite: str
+    components: tuple
+    signed_by: tuple = ()
+
+
+def parse_sources(files: dict[str, str]) -> list[AptSource]:
+    """apt sources from one-line (.list) and deb822 (.sources) files."""
+    out: list[AptSource] = []
+    for name, text in files.items():
+        if name.endswith(".sources"):
+            for block in re.split(r"\n\s*\n", text):
+                fields: dict[str, str] = {}
+                key = None
+                for line in block.splitlines():
+                    if line.startswith("#"):
+                        continue
+                    if line[:1] in (" ", "\t") and key:
+                        fields[key] += " " + line.strip()
+                        continue
+                    if ":" in line:
+                        key, v = line.split(":", 1)
+                        key = key.strip().lower(); fields[key] = v.strip()
+                if "deb" not in fields.get("types", "").split():
+                    continue
+                if fields.get("enabled", "yes").lower() == "no":
+                    continue
+                sb = tuple(s for s in fields.get("signed-by", "").split() if s.startswith("/"))
+                for uri in fields.get("uris", "").split():
+                    for suite in fields.get("suites", "").split():
+                        out.append(AptSource(uri.rstrip("/"), suite,
+                                             tuple(fields.get("components", "").split()), sb))
+        else:
+            for raw in text.splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if not line.startswith("deb "):
+                    continue
+                opts = ()
+                m = re.match(r"deb\s+\[([^\]]*)\]\s+(.*)", line)
+                rest = line[4:].strip()
+                if m:
+                    opts = tuple(m.group(1).split())
+                    rest = m.group(2)
+                parts = rest.split()
+                if len(parts) < 2:
+                    continue
+                sb = tuple(o.split("=", 1)[1] for o in opts if o.startswith("signed-by="))
+                out.append(AptSource(parts[0].rstrip("/"), parts[1], tuple(parts[2:]), sb))
+    return [s for s in out if s.uri.startswith(("http://", "https://"))]
+
+
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_for(key: str) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(key, threading.Lock())
+
+
+class _FileLock:
+    """Thread + process lock on a cache key."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.tlock = _lock_for(str(path))
+
+    def __enter__(self):
+        self.tlock.acquire()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fh = open(self.path, "a+")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        try:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+            self.fh.close()
+        finally:
+            self.tlock.release()
+
+
+def _http_get(url: str, dl: Deadline, max_bytes: int = 256 * 1024 * 1024) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=dl.timeout(HTTP_TIMEOUT_S)) as r:
+            chunks, size = [], 0
+            while True:
+                dl.check()
+                b = r.read(1 << 20)
+                if not b:
+                    break
+                size += len(b)
+                if size > max_bytes:
+                    raise Unverifiable(f"{url}: exceeds {max_bytes} bytes")
+                chunks.append(b)
+            return b"".join(chunks)
+    except urllib.error.HTTPError as e:
+        raise Unverifiable(f"GET {url}: HTTP {e.code}") from None
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        if isinstance(e, BudgetExceeded):
+            raise
+        raise Unverifiable(f"GET {url}: {type(e).__name__}: {e}") from None
+
+
+def _safe(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._+-]", "_", s)[:150]
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _hash(algo: str, data: bytes) -> str:
+    return hashlib.new(algo, data).hexdigest()
+
+
+_HASH_FIELDS = (("SHA256", "sha256"), ("SHA1", "sha1"), ("MD5Sum", "md5"))
+
+
+def _clearsigned_body(text: str) -> str:
+    """The signed content of a clearsigned InRelease. Refuses anything that is
+    not exactly one signed message (apt's rule)."""
+    head = "-----BEGIN PGP SIGNED MESSAGE-----"
+    sig = "-----BEGIN PGP SIGNATURE-----"
+    if text.count(head) != 1 or text.count(sig) != 1 or text.lstrip()[:len(head)] != head:
+        raise Unverifiable("InRelease is not a single clearsigned message")
+    body = text.split(head, 1)[1]
+    hdr, _, body = body.partition("\n\n")
+    body = body.split("\n" + sig, 1)[0]
+    return "\n".join(l[2:] if l.startswith("- ") else l for l in body.split("\n"))
+
+
+def parse_release(text: str) -> dict[str, dict[str, tuple[str, int]]]:
+    """{algo: {relpath: (hexdigest, size)}} from a Release body."""
+    out: dict[str, dict[str, tuple[str, int]]] = {}
+    cur = None
+    for line in text.splitlines():
+        if line and line[0] not in " \t":
+            key = line.split(":", 1)[0]
+            cur = dict(_HASH_FIELDS).get(key)
+            if cur:
+                out.setdefault(cur, {})
+            continue
+        if cur and line.strip():
+            parts = line.split()
+            if len(parts) == 3:
+                out[cur][parts[2]] = (parts[0].lower(), int(parts[1]))
+    return out
+
+
+def parse_packages(text: str) -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {}
+    for block in text.split("\n\n"):
+        e: dict = {}
+        for line in block.splitlines():
+            if not line or line[0] in " \t":
+                continue
+            k, _, v = line.partition(":")
+            if k in ("Package", "Version", "Filename", "Size", "SHA256", "SHA1",
+                     "MD5sum", "Architecture"):
+                e[k] = v.strip()
+        if "Package" in e and "Version" in e and "Filename" in e:
+            out.setdefault(e["Package"], []).append(e)
+    return out
+
+
+_INDEX_MEMO: dict[str, dict] = {}
+_MEMO_MAX = 48
+
+
+def _memo_put(key: str, idx: dict) -> None:
+    # Content-addressed (the key is the index's signed hash), so a memoized
+    # entry can never be stale -- only bounded.
+    with _locks_guard:
+        if len(_INDEX_MEMO) >= _MEMO_MAX:
+            _INDEX_MEMO.pop(next(iter(_INDEX_MEMO)))
+        _INDEX_MEMO[key] = idx
+
+
+class Archive:
+    """Authenticated access to the apt archive(s) an image uses."""
+
+    def __init__(self, sources: list[AptSource], arch: str, keyrings: list[Path],
+                 dl: Deadline, cache: Path = CACHE_DIR):
+        self.sources = sources
+        self.arch = arch
+        self.keyrings = keyrings
+        self.dl = dl
+        self.cache = cache
+        self.notes: list[str] = []
+        self._indices: list[tuple[AptSource, dict[str, list[dict]], str]] | None = None
+
+    # -- signed Release --
+    def _release(self, src: AptSource) -> tuple[dict, str]:
+        base = f"{src.uri}/dists/{src.suite}"
+        cdir = self.cache / "release" / _safe(base)
+        with _FileLock(cdir / ".lock"):
+            stamp = cdir / "verified.json"
+            if stamp.exists() and time.time() - stamp.stat().st_mtime < INDEX_TTL_S:
+                return json.loads(stamp.read_text()), "cached"
+            try:
+                body, how = self._fetch_verified_release(base)
+            except Unverifiable as e:
+                if stamp.exists():
+                    self.notes.append(f"{base}: refresh failed ({e}); using cached "
+                                      "verified Release")
+                    return json.loads(stamp.read_text()), "stale-cache"
+                raise
+            hashes = parse_release(body)
+            _atomic_write(stamp, json.dumps(hashes).encode())
+            return hashes, how
+
+    def _gpgv(self, sig_args: list[str]) -> tuple[bool, str]:
+        if not self.keyrings:
+            return False, "no keyring in original image"
+        argv = ["gpgv", "--status-fd", "1"]
+        for k in self.keyrings:
+            argv += ["--keyring", str(k)]
+        r = _run(argv + sig_args, self.dl, cap=60)
+        status = r.stdout.decode("utf-8", "replace")
+        good = re.findall(r"^\[GNUPG:\] VALIDSIG ", status, re.M)
+        # apt's rule: at least one valid signature from a key in the image's
+        # keyring and no bad or revoked one. A second signer whose key the
+        # image does not carry (ERRSIG ... NO_PUBKEY) is tolerated, as apt does.
+        bad = re.findall(r"^\[GNUPG:\] (BADSIG|REVKEYSIG) ", status, re.M)
+        return bool(good) and not bad, status[-400:]
+
+    def _fetch_verified_release(self, base: str) -> tuple[str, str]:
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                inrel = _http_get(f"{base}/InRelease", self.dl, 64 << 20)
+                p = Path(td) / "InRelease"; p.write_bytes(inrel)
+                ok, st = self._gpgv([str(p)])
+                if not ok:
+                    raise Unverifiable(f"{base}/InRelease signature not valid: {st}")
+                return _clearsigned_body(inrel.decode("utf-8", "replace")), "InRelease+gpgv"
+            except Unverifiable as e:
+                if "signature not valid" in str(e) or "clearsigned" in str(e):
+                    raise
+            rel = _http_get(f"{base}/Release", self.dl, 64 << 20)
+            sig = _http_get(f"{base}/Release.gpg", self.dl, 1 << 20)
+            pr = Path(td) / "Release"; pr.write_bytes(rel)
+            ps = Path(td) / "Release.gpg"; ps.write_bytes(sig)
+            ok, st = self._gpgv([str(ps), str(pr)])
+            if not ok:
+                raise Unverifiable(f"{base}/Release signature not valid: {st}")
+            return rel.decode("utf-8", "replace"), "Release+Release.gpg+gpgv"
+
+    # -- Packages indices --
+    def _packages(self, src: AptSource, comp: str, hashes: dict) -> dict[str, list[dict]]:
+        base = f"{src.uri}/dists/{src.suite}"
+        stem = f"{comp}/binary-{self.arch}/Packages"
+        for ext, dec in ((".xz", lzma.decompress), (".gz", gzip.decompress), ("", None)):
+            rel = stem + ext
+            ref = None
+            for algo in ("sha256", "sha1", "md5"):
+                if rel in hashes.get(algo, {}):
+                    ref = (algo, *hashes[algo][rel]); break
+            if ref is None:
+                continue
+            algo, digest, size = ref
+            cpath = self.cache / "packages" / f"{algo}-{digest}.json"
+            memo = _INDEX_MEMO.get(str(cpath))
+            if memo is not None:
+                return memo
+            with _FileLock(cpath.with_suffix(".lock")):
+                if cpath.exists():
+                    idx = json.loads(cpath.read_text())
+                    _memo_put(str(cpath), idx)
+                    return idx
+                raw = _http_get(f"{base}/{rel}", self.dl)
+                if len(raw) != size or _hash(algo, raw) != digest:
+                    raise Unverifiable(f"{base}/{rel}: hash does not match signed Release")
+                text = (dec(raw) if dec else raw).decode("utf-8", "replace")
+                idx = parse_packages(text)
+                _atomic_write(cpath, json.dumps(idx).encode())
+                _memo_put(str(cpath), idx)
+                return idx
+        return {}
+
+    def indices(self) -> list[tuple[AptSource, dict[str, list[dict]], str]]:
+        if self._indices is not None:
+            return self._indices
+        out = []
+        errors = []
+        for src in self.sources:
+            try:
+                hashes, how = self._release(src)
+                for comp in src.components:
+                    out.append((src, self._packages(src, comp, hashes), how))
+            except Unverifiable as e:
+                errors.append(str(e))
+        if errors:
+            self.notes.extend(errors)
+        if not out:
+            raise Unverifiable("no trusted package index could be loaded: "
+                               + "; ".join(errors)[:400])
+        self._indices = out
+        return out
+
+    def versions(self, pkg: str) -> list[str]:
+        seen: list[str] = []
+        for _src, idx, _how in self.indices():
+            for e in idx.get(pkg, []):
+                if e["Version"] not in seen:
+                    seen.append(e["Version"])
+        return seen
+
+    def find(self, pkg: str, version: str) -> tuple[AptSource, dict, str] | None:
+        for src, idx, how in self.indices():
+            for e in idx.get(pkg, []):
+                if e["Version"] == version and e.get("Architecture") in (self.arch, "all", None):
+                    return src, e, how
+        return None
+
+    def extracted(self, src: AptSource, entry: dict) -> Path:
+        """Download, hash-check against the signed index, `dpkg-deb -x`."""
+        for fld, algo in (("SHA256", "sha256"), ("SHA1", "sha1"), ("MD5sum", "md5")):
+            if entry.get(fld):
+                digest = entry[fld].lower(); break
+        else:
+            raise Unverifiable(f"{entry['Package']} {entry['Version']}: no hash in index")
+        xdir = self.cache / "extract" / f"{algo}-{digest}"
+        with _FileLock(self.cache / "extract" / f"{algo}-{digest}.lock"):
+            if (xdir / ".complete").exists():
+                return xdir
+            raw = _http_get(f"{src.uri}/{entry['Filename']}", self.dl)
+            if _hash(algo, raw) != digest or (entry.get("Size") and len(raw) != int(entry["Size"])):
+                raise Unverifiable(f"{entry['Filename']}: hash does not match signed index")
+            tmp = Path(tempfile.mkdtemp(dir=self.cache / "extract", prefix=".x-"))
+            try:
+                debp = tmp / "pkg.deb"; debp.write_bytes(raw)
+                root = tmp / "root"; root.mkdir()
+                r = _run(["dpkg-deb", "-x", str(debp), str(root)], self.dl, cap=120)
+                if r.returncode != 0:
+                    raise Unverifiable(f"dpkg-deb -x {entry['Filename']} failed: "
+                                       + r.stderr.decode("utf-8", "replace")[:200])
+                debp.unlink()
+                if xdir.exists():
+                    shutil.rmtree(xdir)
+                root.rename(xdir)
+                (xdir / ".complete").write_text(json.dumps(
+                    {"package": entry["Package"], "version": entry["Version"],
+                     "filename": entry["Filename"], algo: digest}))
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            return xdir
+
+
+def _keyrings_from_image(view: ImageView, cache: Path, signed_by: set[str]) -> list[Path]:
+    """Binary keyrings from the original image, dearmored when needed."""
+    out: list[Path] = []
+    paths = ["/etc/apt/trusted.gpg", "/etc/apt/trusted.gpg.d", "/usr/share/keyrings",
+             *sorted(signed_by)]
+    kdir = cache / "keyrings" / _safe(view.image_id.replace("sha256:", ""))
+    kdir.mkdir(parents=True, exist_ok=True)
+    for p in paths:
+        data = view.tar(p)
+        if data is None:
+            continue
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+            for m in tf:
+                if not m.isfile():
+                    continue
+                if not m.name.endswith((".gpg", ".asc", ".pgp")) and m.name != "trusted.gpg":
+                    continue
+                if "removed-keys" in m.name:
+                    continue
+                blob = tf.extractfile(m).read()
+                dst = kdir / _safe(m.name.replace("/", "__"))
+                if blob.lstrip().startswith(b"-----BEGIN PGP"):
+                    r = subprocess.run(["gpg", "--batch", "--dearmor"], input=blob,
+                                       capture_output=True, timeout=30, check=False)
+                    if r.returncode != 0:
+                        continue
+                    blob = r.stdout
+                dst.with_suffix(dst.suffix + ".bin").write_bytes(blob)
+                out.append(dst.with_suffix(dst.suffix + ".bin"))
+    return out
+
+
+def _sources_from_image(view: ImageView) -> tuple[list[AptSource], dict[str, str]]:
+    files: dict[str, str] = {}
+    for p in ("/etc/apt/sources.list", "/etc/apt/sources.list.d"):
+        data = view.tar(p)
+        if data is None:
+            continue
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+            for m in tf:
+                if m.isfile() and (m.name.endswith((".list", ".sources"))):
+                    files[m.name] = tf.extractfile(m).read().decode("utf-8", "replace")
+    return parse_sources(files), files
+
+
+# ----------------------------------------------------------------------------
+# Orchestration
+# ----------------------------------------------------------------------------
+
+def compare_with_deb(observed: FileFacts, path: str, candidates: list[tuple[str, str]],
+                     archive: Archive) -> DebResult:
+    """Compare against each (package, version) candidate's file at `path`."""
+    if not candidates:
+        return DebResult("no_candidate", detail="no package claims this path")
+    tried = []
+    any_path_in_pkg = False
+    unverifiable = []
+    for pkg, ver in candidates[:MAX_CANDIDATE_VERSIONS]:
+        try:
+            hit = archive.find(pkg, ver)
+            if hit is None:
+                tried.append(f"{pkg}={ver}: not in trusted index")
+                unverifiable.append(f"{pkg}={ver} not in archive")
+                continue
+            src, entry, how = hit
+            root = archive.extracted(src, entry)
+        except Unverifiable as e:
+            tried.append(f"{pkg}={ver}: {e}")
+            unverifiable.append(str(e))
+            continue
+        for alias in _alias_paths(path):
+            ref = _facts_from_disk(root / alias.lstrip("/"))
+            if ref.kind == "absent":
+                continue
+            any_path_in_pkg = True
+            if observed.same_content(ref):
+                return DebResult(
+                    "match", package=pkg, version=ver,
+                    trust=f"deb {src.uri} {src.suite} {entry['Filename']} ({how}; "
+                          "index hash; dpkg-deb -x)",
+                    tried=tried + [f"{pkg}={ver}: match at {alias}"])
+            tried.append(f"{pkg}={ver}: differs at {alias}")
+        else:
+            if not any(t.startswith(f"{pkg}={ver}: differs") for t in tried):
+                tried.append(f"{pkg}={ver}: path not shipped")
+    if any_path_in_pkg:
+        return DebResult("mismatch", detail="; ".join(tried)[:400], tried=tried)
+    if unverifiable:
+        return DebResult("unverifiable", detail="; ".join(unverifiable)[:400], tried=tried)
+    return DebResult("no_candidate", detail="; ".join(tried)[:400], tried=tried)
+
+
+def _candidates(path: str, cont_status: dict[str, str], cont_owners: dict[str, set[str]],
+                img_status: dict[str, str], img_owners: dict[str, set[str]],
+                archive: Archive | None) -> list[tuple[str, str]]:
+    pkgs: list[str] = []
+    for p in sorted(img_owners.get(path, ())) + sorted(cont_owners.get(path, ())):
+        if p not in pkgs:
+            pkgs.append(p)
+    out: list[tuple[str, str]] = []
+    for p in pkgs:
+        vers = [v for v in (cont_status.get(p), img_status.get(p)) if v]
+        if archive is not None:
+            try:
+                vers += archive.versions(p)
+            except Unverifiable:
+                pass
+        for v in vers:
+            if (p, v) not in out:
+                out.append((p, v))
+    return out
+
+
+def verify_findings(cid: str, findings: list[str], verify_script: str,
+                    budget_s: float = DEFAULT_BUDGET_S, cache: Path = CACHE_DIR) -> dict:
+    """Decide every `OP PATH` finding. Returns
+    {"paths": {finding: {...}}, "duration_s", "budget_s", "backend", "notes"}.
+
+    Never raises: any failure is turned into reject decisions with
+    pkg_verify='unverifiable'."""
+    t0 = time.monotonic()
+    dl = Deadline(budget_s)
+    res: dict = {"paths": {}, "budget_s": budget_s, "backend": None, "notes": []}
+    pending = []
+    for f in findings:
+        op, _, path = f.partition(" ")
+        if op == "D":
+            d = decide_path(op, None, None, DebResult("not_checked"), False, "n/a")
+            res["paths"][f] = _md(d, None)
+        else:
+            pending.append((f, op, path))
+    if not pending:
+        res["duration_s"] = round(time.monotonic() - t0, 3)
+        return res
+
+    view = None
+    try:
+        image_id = container_image_id(cid, dl)
+        res["image"] = image_id
+        view = ImageView(image_id, dl)
+        backend = detect_backend(view)
+        res["backend"] = backend
+        observed = {f: read_container_file(cid, path, dl) for f, _op, path in pending}
+        image_refs: dict[str, FileFacts] = {}
+        for f, op, path in pending:
+            if op == "C":
+                image_refs[f] = view.file(path)
+
+        archive = None
+        cont_status: dict[str, str] = {}
+        cont_owners: dict[str, set[str]] = {}
+        img_status: dict[str, str] = {}
+        img_owners: dict[str, set[str]] = {}
+        need_deb = [(f, op, path) for f, op, path in pending
+                    if not (op == "C" and observed[f].same_content(image_refs.get(f)))]
+        if backend == "dpkg" and need_deb:
+            paths = [p for _f, _o, p in need_deb]
+            db = read_dpkg_db(cid, paths, dl)           # HINT (agent-controlled)
+            if db is not None:
+                cont_status, cont_owners = db
+            idb = read_dpkg_db(view.name, paths, dl)    # trusted (original image)
+            if idb is not None:
+                img_status, img_owners = idb
+            srcs, _files = _sources_from_image(view)
+            res["sources"] = [f"{s.uri} {s.suite} {' '.join(s.components)}" for s in srcs]
+            if srcs:
+                keyrings = _keyrings_from_image(
+                    view, cache, {k for s in srcs for k in s.signed_by})
+                archive = Archive(srcs, image_arch(image_id, dl), keyrings, dl, cache)
+
+        for f, op, path in pending:
+            obs = observed[f]
+            if obs.kind == "absent":
+                d = Decision(False, "path reported by docker diff is absent on read",
+                             "unverifiable")
+                res["paths"][f] = _md(d, obs)
+                continue
+            deb = DebResult("not_checked")
+            if (f, op, path) in need_deb and backend == "dpkg":
+                if archive is None:
+                    deb = DebResult("unverifiable",
+                                    detail="original image names no http(s) apt source")
+                else:
+                    try:
+                        cands = _candidates(path, cont_status, cont_owners, img_status,
+                                            img_owners, archive)
+                        deb = compare_with_deb(obs, path, cands, archive)
+                    except Unverifiable as e:
+                        deb = DebResult("unverifiable", detail=str(e)[:300])
+            base = path.rsplit("/", 1)[-1]
+            runs = verifier_runs(base, verify_script) if op == "A" else False
+            d = decide_path(op, obs, image_refs.get(f), deb, runs, backend)
+            md = _md(d, obs)
+            if op == "A":
+                md["verifier_runs_name"] = runs
+            if image_refs.get(f) is not None and image_refs[f].kind != "absent":
+                md["image_file"] = image_refs[f].to_md()
+            if deb.tried:
+                md["tried"] = deb.tried[:12]
+            res["paths"][f] = md
+        if archive is not None and archive.notes:
+            res["notes"].extend(archive.notes[:10])
+    except (BudgetExceeded, Unverifiable, subprocess.SubprocessError, OSError,
+            tarfile.TarError, ValueError) as e:
+        res["error"] = f"{type(e).__name__}: {e}"[:400]
+    except Exception as e:  # noqa: BLE001 -- never fail open
+        res["error"] = f"unexpected {type(e).__name__}: {e}"[:400]
+    finally:
+        if view is not None:
+            view.close()
+    for f, op, path in pending:
+        if f not in res["paths"]:
+            d = Decision(False, "package verification did not complete: "
+                         + res.get("error", "unknown"), "unverifiable")
+            res["paths"][f] = _md(d, None)
+    res["duration_s"] = round(time.monotonic() - t0, 3)
+    return res
+
+
+def _md(d: Decision, obs: FileFacts | None) -> dict:
+    md = {"decision": "allow" if d.allow else "reject", "reason": d.reason,
+          "pkg_verify": d.pkg_verify, "package": d.package, "version": d.version,
+          "trust": d.trust}
+    if obs is not None:
+        md["observed"] = obs.to_md()
+    return md

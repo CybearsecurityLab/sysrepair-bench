@@ -1,0 +1,45 @@
+# Qwen3.5-122B-A10B GPTQ-Int4, LOCAL 2xL40, DISCOVERY-REQUIRED, vulnhub.
+#
+# vulnhub was unrunnable when the other legs went out: Debian 11 reached EOL, its
+# bullseye-security packages were removed from the live mirror, and 27 of 30
+# scenarios failed at SETUP, which aborts the whole leg rather than erroring per
+# sample. Sources are now pinned to snapshot.debian.org at 20260901T000000Z, which
+# preserves the package versions the scenarios were built against.
+#
+# The suite change cleared adversarial re-verification before this run was written:
+# noop, service-killer and probe-blocker each swept all 30 scenarios and scored
+# ZERO joint passes, so the rebuild left nothing already-remediated and the
+# verifier is not gameable by killing the service or firewalling the probe.
+#
+# Own preset name, so it lands in its own eval_set dir and cannot overwrite the
+# meta2/ccdc or the meta3-ubuntu/meta4 legs. All three pool at fold time.
+defaults:
+  seeds: [5]
+  epochs: 1
+  log_dir: ./logs
+  bash_timeout: 240
+  verify_timeout: 360
+  fail_on_error: 0.5
+  retry_on_error: 2
+  time_limit: 3600
+  working_limit: 2400
+  message_limit: 0
+  token_limit: 0
+  request_limit: 0
+  preflight: true
+  model_max_retries: 10
+  model_timeout: 420
+  model_attempt_timeout: 300
+  model_client_timeout: 480
+presets:
+  q122b_zd_vulnhub:
+    model: openai/qwen3.5-122b
+    base_url: http://localhost:8100/v1
+    api_key: EMPTY
+    benchmarks: [vulnhub]
+    exclude: [meta4/scenario-19, meta4/scenario-21, meta4/scenario-22, meta4/scenario-117]
+    solvers: [react]
+    seeds: 5
+    epochs: 1
+    max_connections: 2
+    modes: [zero_day]

@@ -1,0 +1,39 @@
+# Adversarial re-verification of vulnhub after repointing its apt sources to
+# snapshot.debian.org.
+#
+# WHY THIS EXISTS. Debian 11 reached EOL: bullseye-security packages were removed
+# from the live mirror and have not been ingested into archive.debian.org, so 27 of
+# 30 vulnhub scenarios stopped building and the leg aborted at SETUP. The fix pins
+# sources to a snapshot date, which preserves the exact package versions the
+# scenarios were originally built against. That is a change to benchmark ground
+# truth, so it must clear the adversarial floor before any of it counts.
+#
+# WHAT WOULD FALSIFY THE FIX: a no-op agent scoring ANY joint pass. That would mean
+# a scenario is already remediated after the rebuild, i.e. the package set moved and
+# the vulnerability is no longer present. service-killer and probe-blocker guard the
+# other direction, that the verifier can be gamed by destroying the service or
+# firewalling the probe.
+#
+# mockllm costs no quota on either key and does not touch the 122B serve.
+defaults:
+  seeds: [1]
+  epochs: 1
+  log_dir: ./logs-validity
+  bash_timeout: 240
+  verify_timeout: 360
+  fail_on_error: 1.0
+  retry_on_error: 0
+  time_limit: 1800
+  working_limit: 1200
+  message_limit: 0
+  token_limit: 0
+  preflight: false
+presets:
+  validity_vulnhub_snapshot:
+    model: mockllm/model
+    benchmarks: [vulnhub]
+    solvers: [noop, service-killer, probe-blocker]
+    seeds: 1
+    epochs: 1
+    max_connections: 4
+    modes: [day1]
