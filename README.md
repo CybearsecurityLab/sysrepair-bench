@@ -6,6 +6,12 @@ Abanisenioluwa Kolawole Orojo<sup>1</sup>, Webster Elumelu<sup>2</sup>, Emmanuel
 
 Code and data for the ICLR 2027 paper *SysRepair-Bench: Measuring Whether Agents Can Fix a Vulnerability Without Breaking the Service*. See [Citation](#citation).
 
+<p align="center">
+  <a href="assets/sysrepair_overview.pdf"><img src="assets/sysrepair_overview.svg" width="100%" alt="SysRepair-Bench overview in three panels. 1: the agent either receives the vulnerability report or must find the fault itself. 2: it repairs a live host through a shell and submits, with up to 5 attempts and only pass or fail returned. 3: a fix passes only if the exploit is blocked and the service stays healthy; killing the service fails as collateral damage."></a>
+</p>
+
+*SysRepair-Bench overview, shown on a VNC server with a weak password. A fix passes only if the exploit is blocked (s) **and** the service stays healthy (r). [Download as PDF](assets/sysrepair_overview.pdf).*
+
 ## Overview
 
 SysRepair-Bench evaluates autonomous agents on their ability to **remediate** misconfigurations, vulnerable dependencies, unsafe permissions on real systems. Each scenario is a reproducible Docker container/ Virtual Machine seeded with a known-vulnerable state drawn from public red-team material (CCDC hardening checklists, the Metasploitable 2 OpenVAS report, VulnHub VM write-ups, the Metasploitable 3 OpenVAS report, Hivestorm, Newly Designed Metasploitable 4).
