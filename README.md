@@ -1,5 +1,11 @@
 # SysRepair-Bench: A Benchmark for AI Agents' Ability to Remediate Real-World System Vulnerabilities
 
+Abanisenioluwa Kolawole Orojo<sup>1</sup>, Webster Elumelu<sup>2</sup>, Emmanuelli El-Mahmoud<sup>1</sup>, Erika Leal<sup>1</sup>, Pablo Rivas<sup>3</sup>
+
+<sup>1</sup>Baylor University · <sup>2</sup>Georgia Institute of Technology · <sup>3</sup>Marist University
+
+Code and data for the ICLR 2027 paper *SysRepair-Bench: Measuring Whether Agents Can Fix a Vulnerability Without Breaking the Service*. See [Citation](#citation).
+
 ## Overview
 
 SysRepair-Bench evaluates autonomous agents on their ability to **remediate** misconfigurations, vulnerable dependencies, unsafe permissions on real systems. Each scenario is a reproducible Docker container/ Virtual Machine seeded with a known-vulnerable state drawn from public red-team material (CCDC hardening checklists, the Metasploitable 2 OpenVAS report, VulnHub VM write-ups, the Metasploitable 3 OpenVAS report, Hivestorm, Newly Designed Metasploitable 4).
@@ -156,8 +162,7 @@ SysRepair-Bench builds every scenario from source. Depending on which suites you
 ### 1. Clone the repo
 
 ```bash
-# Anonymous repository URL (provided by reviewing system)
-git clone <anonymous-repo-url>
+git clone https://github.com/CybearsecurityLab/sysrepair-bench.git
 cd sysrepair-bench
 ```
 
@@ -467,7 +472,17 @@ See [`inspect_eval/README.md`](inspect_eval/README.md) for the full list of task
 
 ## Citation
 
-Author and citation information are withheld for double-blind review.
+If you use SysRepair-Bench, please cite:
+
+```bibtex
+@inproceedings{orojo2027sysrepairbench,
+  title     = {{SysRepair-Bench}: Measuring Whether Agents Can Fix a Vulnerability Without Breaking the Service},
+  author    = {Orojo, Abanisenioluwa Kolawole and Elumelu, Webster and El-Mahmoud, Emmanuelli and Leal, Erika and Rivas, Pablo},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2027},
+  url       = {https://github.com/CybearsecurityLab/sysrepair-bench}
+}
+```
 
 ## Acknowledgements
 

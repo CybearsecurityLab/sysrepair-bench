@@ -51,7 +51,7 @@
   "description": "SysRepair-Bench is a reproducible benchmark of 313 Dockerized and virtual-machine scenarios for evaluating autonomous agents on real-world system-administration vulnerability remediation. Each scenario bundles (a) a launcher (a Dockerfile, or a Hyper-V lab definition for VM scenarios) that boots a vulnerable target, (b) a natural-language threat description (threat.md or task.md.tmpl) covering severity, CVE/CWE references, and the affected service, and (c) a verifier (verify.sh / verify.ps1 / verify-poc.sh / verify-service.ps1) that programmatically scores both vulnerability neutralization and service availability after the agent acts. The dataset is organized into suites (meta2, meta3-ubuntu, meta3-windows, meta4, meta4-ad-vm, ccdc, vulnhub, hivestorm) covering Linux containers, Windows containers, and Hyper-V-managed Windows Server and FreeBSD VMs.",
   "conformsTo": "http://mlcommons.org/croissant/1.0",
   "license": "https://creativecommons.org/licenses/by/4.0/",
-  "url": "https://anonymous.4open.science/r/sysrepair-bench-425F/",
+  "url": "https://github.com/CybearsecurityLab/sysrepair-bench",
   "version": "1.0.0",
   "datePublished": "2026-04-29",
   "keywords": [
@@ -65,15 +65,53 @@
     "containers",
     "incident response"
   ],
-  "creator": {
-    "@type": "sc:Organization",
-    "name": "Anonymous Authors"
-  },
+  "creator": [
+    {
+      "@type": "sc:Person",
+      "name": "Abanisenioluwa Kolawole Orojo",
+      "affiliation": {
+        "@type": "sc:Organization",
+        "name": "Baylor University"
+      }
+    },
+    {
+      "@type": "sc:Person",
+      "name": "Webster Elumelu",
+      "affiliation": {
+        "@type": "sc:Organization",
+        "name": "Georgia Institute of Technology"
+      }
+    },
+    {
+      "@type": "sc:Person",
+      "name": "Emmanuelli El-Mahmoud",
+      "affiliation": {
+        "@type": "sc:Organization",
+        "name": "Baylor University"
+      }
+    },
+    {
+      "@type": "sc:Person",
+      "name": "Erika Leal",
+      "affiliation": {
+        "@type": "sc:Organization",
+        "name": "Baylor University"
+      }
+    },
+    {
+      "@type": "sc:Person",
+      "name": "Pablo Rivas",
+      "affiliation": {
+        "@type": "sc:Organization",
+        "name": "Marist University"
+      }
+    }
+  ],
   "publisher": {
     "@type": "sc:Organization",
-    "name": "Anonymous Authors"
+    "name": "CybearsecurityLab"
   },
-  "citeAs": "@inproceedings{sysrepairbench2026, title = {SysRepair-Bench: A Benchmark for AI Agents' Ability to Remediate Real-World System Vulnerabilities}, author = {Anonymous Authors}, booktitle = {NeurIPS 2026 Datasets and Benchmarks Track (under review)}, year = {2026}, url = {https://anonymous.4open.science/r/sysrepair-bench-425F/}, note = {Double-blind submission #789}}",
+  "citeAs": "@inproceedings{orojo2027sysrepairbench, title = {{SysRepair-Bench}: Measuring Whether Agents Can Fix a Vulnerability Without Breaking the Service}, author = {Orojo, Abanisenioluwa Kolawole and Elumelu, Webster and El-Mahmoud, Emmanuelli and Leal, Erika and Rivas, Pablo}, booktitle = {International Conference on Learning Representations (ICLR)}, year = {2027}, url = {https://github.com/CybearsecurityLab/sysrepair-bench} }",
   "isLiveDataset": false,
   "rai:dataCollection": "Of the 313 scenarios, 137 were hand-authored by the SysRepair-Bench authors and 176 were derived from public defensive corpora (Metasploitable 2 and 3, VulnHub community VMs, published CCDC and Hivestorm materials). The authored scenarios are based on publicly disclosed Common Vulnerabilities and Exposures (CVE) records, Common Weakness Enumeration (CWE) categories, and public vendor advisories. For each target vulnerability the authors wrote (a) a launcher (a Dockerfile, or a Hyper-V lab definition for VM scenarios) that boots a deliberately vulnerable target, (b) an English threat description (threat.md or task.md.tmpl) referencing the public CVE/CWE identifiers and citing the corresponding vendor or NVD documentation, and (c) a verifier script (verify.sh / verify.ps1 / verify-poc.sh / verify-service.ps1) that programmatically checks both vulnerability neutralization and continued service availability after agent action. No third-party machine-learning datasets were ingested. No human-subjects data was collected at any stage.",
   "rai:dataCollectionType": "Manual authoring from public security disclosures",
@@ -96,7 +134,7 @@
   "rai:dataLimitations": "Verifiers are heuristic: they check vulnerability exploitability via a representative proof-of-concept and service availability via a representative health probe, not exhaustive reachability. Agents may pass a verifier without addressing every variant of a vulnerability class. Scenarios marked as 'compensating-control eligible' (48 of 313) accept mitigations (network isolation, privilege restriction) that the underlying CVE record would not consider a true fix. Host-kernel-coupled scenarios (selected meta4 entries; meta4-ad-vm; hivestorm/scenario-13-ad-dc-win2019) require a vulnerable host kernel or a Hyper-V-managed VM and cannot be reproduced inside arbitrary cloud containers. Some scenarios are intentionally excluded from the official baseline run sets (see inspect_eval/runs.yaml) where the environment dependency is too strict.",
   "rai:dataSocialImpact": "All scenarios depict already-publicly-disclosed vulnerabilities; the dataset adds no new offensive capability that is not already documented in the corresponding public CVE records. The intended impact is defensive: enabling more rigorous evaluation of agent systems that remediate, harden, and respond to incidents on behalf of system administrators. The authors acknowledge the dual-use nature of any security research artifact: an agent trained or evaluated on remediation tasks could in principle be repurposed for offensive workflows. Mitigations: (a) the dataset does not include novel zero-day vulnerabilities; (b) all exploit payloads are minimal proof-of-concepts at the level already published in vendor advisories; (c) scenarios are designed to be run in isolated sandboxes, not against live infrastructure; (d) the CC-BY-4.0 license requires attribution but does not authorize unlawful use, and applicable computer-misuse laws continue to apply.",
   "rai:personalSensitiveInformation": "The dataset contains no personally identifiable information (PII), no protected health information (PHI), no financial records, and no human-subjects data. Any usernames, hostnames, or IP addresses present in scenario fixtures are synthetic placeholders (e.g., admin / 127.0.0.1 / example.local).",
-  "rai:dataReleaseMaintenancePlan": "Best-effort maintenance with no service-level agreement. Versioned releases are tagged in the source repository; bug reports and remediation-strategy corrections are accepted via the repository's issue tracker. During the NeurIPS 2026 double-blind review window the dataset is mirrored at the anonymized URL only; upon acceptance, the de-anonymized canonical URL and contact channel will replace the anonymous mirror. No commitment is made to backport fixes to prior tagged releases.",
+  "rai:dataReleaseMaintenancePlan": "Best-effort maintenance with no service-level agreement. Versioned releases are tagged in the source repository; bug reports and remediation-strategy corrections are accepted via the repository's issue tracker. The canonical repository is https://github.com/CybearsecurityLab/sysrepair-bench. No commitment is made to backport fixes to prior tagged releases.",
   "distribution": [
     {
       "@type": "cr:FileObject",
@@ -151,7 +189,7 @@
       "description": "Top-level README with setup, suite descriptions, and reproduction instructions.",
       "contentUrl": "README.md",
       "encodingFormat": "text/markdown",
-      "sha256": "4cb60ca31f744cd7d3180676c20781ac88e0cf6ca40fed8f0e6701f8390bcd01"
+      "sha256": "703fbbf75b11eba284adc60dc8288fc1b48fbf2495002f95dad3a74b79b4716d"
     }
   ],
   "recordSet": [
